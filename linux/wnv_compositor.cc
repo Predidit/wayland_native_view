@@ -184,9 +184,9 @@ void SurfaceState::MergeFrom(SurfaceState* other) {
   if (other->attached) {
     attached = true;
     SetBuffer(other->buffer);
-    dx += other->dx;
-    dy += other->dy;
   }
+  dx += other->dx;  // wl_surface.offset may come without an attach
+  dy += other->dy;
   if (other->has_scale) {
     has_scale = true;
     scale = other->scale;
@@ -300,16 +300,19 @@ static void SurfaceDestroyRequest(wl_client*, wl_resource* r) {
 static void SurfaceAttach(wl_client*, wl_resource* r, wl_resource* buffer,
                           int32_t x, int32_t y) {
   Surface* s = SurfaceFromResource(r);
-  if (wl_resource_get_version(r) >= WL_SURFACE_OFFSET_SINCE_VERSION &&
-      (x != 0 || y != 0)) {
+  const bool has_offset_request =
+      wl_resource_get_version(r) >= WL_SURFACE_OFFSET_SINCE_VERSION;
+  if (has_offset_request && (x != 0 || y != 0)) {
     wl_resource_post_error(r, WL_SURFACE_ERROR_INVALID_OFFSET,
                            "attach offset must be zero, use wl_surface.offset");
     return;
   }
   s->pending.attached = true;
   s->pending.SetBuffer(buffer);
-  s->pending.dx = x;
-  s->pending.dy = y;
+  if (!has_offset_request) {  // newer clients send wl_surface.offset instead
+    s->pending.dx = x;
+    s->pending.dy = y;
+  }
 }
 
 static void SurfaceDamage(wl_client*, wl_resource* r, int32_t x, int32_t y,
@@ -1141,6 +1144,12 @@ void CompositorImpl::ApplySurfaceState(Surface* s, SurfaceState* st) {
     wl_list_remove(&fc->link);
     fc->seq = published_seq + 1;
     wl_list_insert(frame_callbacks.prev, &fc->link);
+  }
+
+  // Offsetting the pointer surface moves the hotspot the other way.
+  if (s == cursor_surface) {
+    cursor_hotspot_x -= st->dx;
+    cursor_hotspot_y -= st->dy;
   }
 
   st->Reset();
