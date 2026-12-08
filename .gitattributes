@@ -1,0 +1,3 @@
+# Keep LF everywhere (shell, C++ and Dart sources are used on Linux).
+* text=auto eol=lf
+*.png binary
