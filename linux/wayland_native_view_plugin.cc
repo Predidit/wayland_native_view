@@ -218,7 +218,7 @@ static void ApplyClientCursor(WaylandNativeViewPlugin* self, const wnv::CursorIm
     }
   }
   if (g_getenv("WNV_DEBUG") != nullptr) {
-    g_message("[wayland_native_view] client cursor: kind=%d %dx%d@%g hotspot=%d,%d",
+    g_message("[wayland_native_view] client cursor: kind=%d %dx%d@%d hotspot=%d,%d",
               static_cast<int>(img->kind), img->width, img->height, img->scale,
               img->hotspot_x, img->hotspot_y);
   }

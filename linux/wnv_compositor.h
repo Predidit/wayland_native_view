@@ -78,7 +78,7 @@ struct CursorImage {
   Kind kind = Kind::kDefault;
   int32_t width = 0, height = 0;  // pixels
   int32_t hotspot_x = 0, hotspot_y = 0;  // logical (surface) coordinates
-  double scale = 1;  // image pixels per logical pixel
+  int32_t scale = 1;  // image pixels per logical pixel (GDK takes integers only)
   // Premultiplied ARGB32 (cairo native byte order), stride = width * 4.
   std::vector<uint8_t> pixels;
 };

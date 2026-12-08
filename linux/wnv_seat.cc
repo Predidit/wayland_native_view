@@ -468,32 +468,57 @@ void CompositorImpl::UpdateCursor() {
   } else if (cursor_surface->shm) {
     ShmContent* c = cursor_surface->shm.get();
     std::lock_guard<std::mutex> lock(c->mu);
-    if (c->width <= 0 || c->height <= 0) return;
-    img.kind = CursorImage::Kind::kImage;
-    img.width = c->width;
-    img.height = c->height;
-    // Buffer scale, or the wp_viewport destination size (clients such as mpv
-    // size HiDPI cursors that way).
     const int logical_w = cursor_surface->width();
-    img.scale = logical_w > 0 ? static_cast<double>(c->width) / logical_w
-                              : std::max(1, cursor_surface->scale);
+    const int logical_h = cursor_surface->height();
+    if (c->width <= 0 || c->height <= 0 || logical_w <= 0 || logical_h <= 0) return;
+
+    // Part of the buffer shown (wp_viewport source), in buffer pixels.
+    const int buffer_scale = std::max(1, cursor_surface->scale);
+    double src_x = 0, src_y = 0, src_w = c->width, src_h = c->height;
+    if (cursor_surface->source_w > 0) {
+      src_x = cursor_surface->source_x * buffer_scale;
+      src_y = cursor_surface->source_y * buffer_scale;
+      src_w = cursor_surface->source_w * buffer_scale;
+      src_h = cursor_surface->source_h * buffer_scale;
+    }
+    // GDK cursors only take integer scales. Keep an integer image scale
+    // (buffer scale, or a viewport destination such as mpv's), and resample
+    // any other ratio (GTK 4 shows a 32 px cursor at 42 logical px) at the
+    // output scale.
+    const double ratio = src_w / logical_w;
+    const long whole = std::lround(ratio);
+    const int scale = whole >= 1 && std::fabs(ratio - whole) < 0.01
+                          ? static_cast<int>(whole)
+                          : std::max(1, output_scale);
+    img.kind = CursorImage::Kind::kImage;
+    img.scale = scale;
+    img.width = logical_w * scale;
+    img.height = logical_h * scale;
     img.hotspot_x = cursor_hotspot_x;
     img.hotspot_y = cursor_hotspot_y;
-    img.pixels.resize(static_cast<size_t>(c->width) * c->height * 4);
-    if (c->swizzle) {
-      // Already B,G,R,A in memory == cairo ARGB32 on little endian.
-      memcpy(img.pixels.data(), c->pixels.data(), img.pixels.size());
-    } else {
-      for (size_t i = 0; i < img.pixels.size(); i += 4) {
-        img.pixels[i + 0] = c->pixels[i + 2];
-        img.pixels[i + 1] = c->pixels[i + 1];
-        img.pixels[i + 2] = c->pixels[i + 0];
-        img.pixels[i + 3] = c->pixels[i + 3];
-      }
-    }
-    if (c->opaque) {
-      for (size_t i = 3; i < img.pixels.size(); i += 4) img.pixels[i] = 0xff;
-    }
+    img.pixels.resize(static_cast<size_t>(img.width) * img.height * 4);
+
+    // Crop, scale and convert to premultiplied ARGB32 in one composite.
+    const pixman_format_code_t format =
+        c->swizzle ? (c->opaque ? PIXMAN_x8r8g8b8 : PIXMAN_a8r8g8b8)
+                   : (c->opaque ? PIXMAN_x8b8g8r8 : PIXMAN_a8b8g8r8);
+    pixman_image_t* src = pixman_image_create_bits(
+        format, c->width, c->height, reinterpret_cast<uint32_t*>(c->pixels.data()),
+        c->width * 4);
+    pixman_image_t* dst = pixman_image_create_bits(
+        PIXMAN_a8r8g8b8, img.width, img.height,
+        reinterpret_cast<uint32_t*>(img.pixels.data()), img.width * 4);
+    pixman_transform_t transform = {{
+        {pixman_double_to_fixed(src_w / img.width), 0, pixman_double_to_fixed(src_x)},
+        {0, pixman_double_to_fixed(src_h / img.height), pixman_double_to_fixed(src_y)},
+        {0, 0, pixman_fixed_1},
+    }};
+    pixman_image_set_transform(src, &transform);
+    pixman_image_set_filter(src, PIXMAN_FILTER_BILINEAR, nullptr, 0);
+    pixman_image_composite32(PIXMAN_OP_SRC, src, nullptr, dst, 0, 0, 0, 0, 0, 0, img.width,
+                             img.height);
+    pixman_image_unref(src);
+    pixman_image_unref(dst);
   } else {
     // Not committed yet (or a GPU buffer): wait for the shm content.
     return;
