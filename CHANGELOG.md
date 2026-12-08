@@ -1,3 +1,14 @@
+## 0.0.2
+
+* Add `wp_viewporter` (surface crop and scale). mpv requires it for its
+  default `gpu-next` output; before, it fell back to its SDL renderer.
+* Client cursors sized with a `wp_viewport` destination are shown at the
+  right HiDPI scale.
+* `launch()` now starts clients with `ProcessStartMode.inheritStdio` by
+  default, so their output goes to the app's stdout/stderr. Before, the
+  output pipes were never read, and a client that logged more than 64 KiB
+  blocked. Pass `mode: ProcessStartMode.normal` to read the output yourself.
+
 ## 0.0.1
 
 * Initial release.

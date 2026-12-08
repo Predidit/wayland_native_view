@@ -1,6 +1,6 @@
 name: wayland_native_view
 description: "Embed native Wayland apps such as WebKitGTK in Flutter Linux apps through an in-process nested compositor rendered into a texture, with switchable input passthrough."
-version: 0.0.1
+version: 0.0.2
 repository: https://github.com/Predidit/wayland_native_view
 issue_tracker: https://github.com/Predidit/wayland_native_view/issues
 topics:
