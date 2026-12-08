@@ -170,7 +170,7 @@ await controller.setInputPassthrough(false);
 | `create({windowMode, keyboard, socketName, background, inputPassthrough, enableDmabuf})` | Starts a nested compositor and registers its texture. |
 | `socketName`, `socketPath` | The Wayland socket clients connect to. |
 | `clientEnvironment([overrides])` | Environment for a client: sets `WAYLAND_DISPLAY`, removes `DISPLAY`, sets the toolkit backend variables. |
-| `launch(exe, args, {environment, workingDirectory})` | Starts a client with that environment. Processes are killed on `dispose()`. |
+| `launch(exe, args, {environment, workingDirectory, mode})` | Starts a client with that environment. Its output goes to the app's stdout/stderr unless `mode` is `ProcessStartMode.normal` (then read both streams). Processes are killed on `dispose()`. |
 | `events` | Stream of `WaylandClientConnected/Disconnected` and `WaylandToplevelMapped/Unmapped/Changed`. |
 | `toplevel` | `ValueNotifier<WaylandToplevel?>`: the main window (title, app id, pid, size). |
 | `toplevels` | All mapped toplevels. |

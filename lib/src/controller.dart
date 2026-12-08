@@ -273,19 +273,29 @@ class WaylandNativeViewController {
 
   /// Starts [executable] as a client of this compositor. The process is
   /// terminated when the controller is disposed.
+  ///
+  /// By default ([ProcessStartMode.inheritStdio]) the client writes to this
+  /// app's stdout and stderr. With [ProcessStartMode.normal] its output is
+  /// available on the returned [Process]; both streams must then be consumed,
+  /// or the client blocks as soon as a pipe buffer (64 KiB) is full.
   Future<Process> launch(
     String executable,
     List<String> arguments, {
     Map<String, String>? environment,
     String? workingDirectory,
+    ProcessStartMode mode = ProcessStartMode.inheritStdio,
   }) async {
     _checkAlive();
+    if (mode != ProcessStartMode.inheritStdio && mode != ProcessStartMode.normal) {
+      throw ArgumentError.value(mode, 'mode', 'detached clients cannot be managed');
+    }
     final process = await Process.start(
       executable,
       arguments,
       environment: clientEnvironment(environment),
       includeParentEnvironment: false,
       workingDirectory: workingDirectory,
+      mode: mode,
     );
     _processes.add(process);
     unawaited(process.exitCode.then((_) => _processes.remove(process)));
