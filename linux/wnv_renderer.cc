@@ -378,13 +378,14 @@ void Renderer::Render(const Snapshot& snap) {
     const float r = static_cast<float>(x1 / out_w_ * 2.0 - 1.0);
     const float t = static_cast<float>(y0 / out_h_ * 2.0 - 1.0);
     const float b = static_cast<float>(y1 / out_h_ * 2.0 - 1.0);
-    const float v0 = y_invert ? 1.0f : 0.0f;
-    const float v1 = y_invert ? 0.0f : 1.0f;
+    const float u0 = item.u0, u1 = item.u1;
+    const float v0 = y_invert ? 1.0f - item.v0 : item.v0;
+    const float v1 = y_invert ? 1.0f - item.v1 : item.v1;
     const float verts[16] = {
-        l, t, 0.0f, v0,  //
-        r, t, 1.0f, v0,  //
-        l, b, 0.0f, v1,  //
-        r, b, 1.0f, v1,  //
+        l, t, u0, v0,  //
+        r, t, u1, v0,  //
+        l, b, u0, v1,  //
+        r, b, u1, v1,  //
     };
     glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
     glBindTexture(GL_TEXTURE_2D, tex);

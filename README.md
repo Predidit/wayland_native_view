@@ -8,8 +8,8 @@ A Linux-only Flutter plugin that embeds native Wayland applications in a
 Flutter app, a "platform view" for Linux desktop.
 
 It runs a small **nested Wayland compositor** inside the Flutter process. You
-start any Wayland client (WebKitGTK, GTK/Qt apps, MiniBrowser…) against that
-compositor's socket, and its windows are composited into a **Flutter
+start any Wayland client (WebKitGTK, mpv, GTK/Qt apps, MiniBrowser…) against
+that compositor's socket, and its windows are composited into a **Flutter
 `Texture`**. Mouse, wheel/trackpad, touch and keyboard input on the widget is
 forwarded to the client as real Wayland input events. Passthrough can be
 switched off at runtime.
@@ -25,7 +25,8 @@ switched off at runtime.
  │  C++:    ▼                       │                                     │
  │   nested compositor (libwayland-server, GLib main loop)                │
  │     wl_compositor/subcompositor, xdg_shell, wl_seat, wl_shm,           │
- │     zwp_linux_dmabuf_v1, wl_data_device, xdg-decoration (SSD)          │
+ │     zwp_linux_dmabuf_v1, wp_viewporter, wl_data_device,                │
+ │     xdg-decoration (SSD)                                               │
  │          │ snapshot of surfaces  ──▶ FlTextureGL (raster thread,       │
  │          │                          shared EGL context, FBO composite) │
  └──────────┼─────────────────────────────────────────────────────────────┘
@@ -116,9 +117,9 @@ libwayland-dev libwayland-bin   # libwayland-server + wayland-scanner
 libxkbcommon-dev libpixman-1-dev libepoxy-dev libegl-dev libgtk-3-dev
 ```
 
-The protocol XMLs (`xdg-shell`, `linux-dmabuf-v1`, `xdg-decoration`, KDE
-`server-decoration`) are vendored in `linux/protocols/`. `wayland-protocols`
-is not needed.
+The protocol XMLs (`xdg-shell`, `linux-dmabuf-v1`, `viewporter`,
+`xdg-decoration`, KDE `server-decoration`) are vendored in
+`linux/protocols/`. `wayland-protocols` is not needed.
 
 * Flutter must use its OpenGL renderer, which is the default on Linux.
   `FLUTTER_LINUX_RENDERER=software` is not supported, because frames are
@@ -249,6 +250,7 @@ changes.
   and decorations.
 * `linux/wnv_seat.cc`: pointer, keyboard (xkbcommon), touch, cursors,
   focus, popup grabs and the passthrough gate.
+* `linux/wnv_viewporter.cc`: wp_viewporter (surface crop and scale).
 * `linux/wnv_dmabuf.cc`: linux-dmabuf v4, the format table, and EGL queries.
   EGL extension functions are resolved by hand because libepoxy checks them
   against the current display.
@@ -278,5 +280,6 @@ distributed under their own licenses as stated in each file:
 | --- | --- | --- |
 | `xdg-shell.xml` | wayland-protocols | MIT (Expat) |
 | `linux-dmabuf-v1.xml` | wayland-protocols | MIT (Expat) |
+| `viewporter.xml` | wayland-protocols | MIT (Expat) |
 | `xdg-decoration-unstable-v1.xml` | wayland-protocols | MIT (Expat) |
 | `server-decoration.xml` | KDE plasma-wayland-protocols | LGPL-2.1-or-later |

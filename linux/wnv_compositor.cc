@@ -176,6 +176,8 @@ void SurfaceState::Reset() {
   pixman_region32_clear(&damage);
   pixman_region32_clear(&buffer_damage);
   has_input = false;
+  has_viewport_source = false;
+  has_viewport_destination = false;
 }
 
 void SurfaceState::MergeFrom(SurfaceState* other) {
@@ -195,6 +197,18 @@ void SurfaceState::MergeFrom(SurfaceState* other) {
     has_input = true;
     input_infinite = other->input_infinite;
     pixman_region32_copy(&input, &other->input);
+  }
+  if (other->has_viewport_source) {
+    has_viewport_source = true;
+    source_x = other->source_x;
+    source_y = other->source_y;
+    source_w = other->source_w;
+    source_h = other->source_h;
+  }
+  if (other->has_viewport_destination) {
+    has_viewport_destination = true;
+    destination_w = other->destination_w;
+    destination_h = other->destination_h;
   }
   wl_list_insert_list(frame_callbacks.prev, &other->frame_callbacks);
   wl_list_init(&other->frame_callbacks);
@@ -845,6 +859,10 @@ bool CompositorImpl::Init(std::string* error) {
     *error = "failed to create wl_data_device_manager";
     return false;
   }
+  if (!InitViewporter()) {
+    *error = "failed to create wp_viewporter";
+    return false;
+  }
   InitDecorations();
   if (config.enable_dmabuf) InitDmabuf();
 
@@ -1001,12 +1019,18 @@ void CompositorImpl::CopyShmBuffer(Surface* s, wl_resource* buffer,
     pixman_region32_init(&dmg);
     pixman_region32_copy(&dmg, &state->buffer_damage);
     if (pixman_region32_not_empty(&state->damage)) {
-      const int sc = std::max(1, s->scale);
-      pixman_box32_t* e = pixman_region32_extents(&state->damage);
-      pixman_region32_union_rect(
-          &dmg, &dmg, e->x1 * sc, e->y1 * sc,
-          static_cast<uint32_t>(std::max(0, (e->x2 - e->x1) * sc)),
-          static_cast<uint32_t>(std::max(0, (e->y2 - e->y1) * sc)));
+      if (s->has_viewport_transform()) {
+        // Cropped or scaled surface: refresh the whole buffer.
+        pixman_region32_union_rect(&dmg, &dmg, 0, 0, static_cast<uint32_t>(w),
+                                   static_cast<uint32_t>(h));
+      } else {
+        const int sc = std::max(1, s->scale);
+        pixman_box32_t* e = pixman_region32_extents(&state->damage);
+        pixman_region32_union_rect(
+            &dmg, &dmg, e->x1 * sc, e->y1 * sc,
+            static_cast<uint32_t>(std::max(0, (e->x2 - e->x1) * sc)),
+            static_cast<uint32_t>(std::max(0, (e->y2 - e->y1) * sc)));
+      }
     }
     if (state->dx != 0 || state->dy != 0) {
       pixman_region32_union_rect(&dmg, &dmg, 0, 0, static_cast<uint32_t>(w),
@@ -1064,6 +1088,16 @@ void CompositorImpl::CopyShmBuffer(Surface* s, wl_resource* buffer,
 
 void CompositorImpl::ApplySurfaceState(Surface* s, SurfaceState* st) {
   if (st->has_scale) s->scale = st->scale;
+  if (st->has_viewport_source) {
+    s->source_x = st->source_x;
+    s->source_y = st->source_y;
+    s->source_w = st->source_w;
+    s->source_h = st->source_h;
+  }
+  if (st->has_viewport_destination) {
+    s->destination_w = st->destination_w;
+    s->destination_h = st->destination_h;
+  }
 
   if (st->attached) {
     wl_resource* buffer = st->buffer;
@@ -1111,6 +1145,7 @@ void CompositorImpl::ApplySurfaceState(Surface* s, SurfaceState* st) {
 
   st->Reset();
 
+  if (!ValidateViewport(s)) return;  // the client is being disconnected
   if (s->role == SurfaceRole::kXdg && s->xdg != nullptr) XdgSurfaceCommit(s->xdg);
   if (s->role == SurfaceRole::kCursor && s == cursor_surface) UpdateCursor();
   if (s->has_content && (s->role != SurfaceRole::kCursor)) {
@@ -1152,6 +1187,10 @@ void CompositorImpl::DestroySurface(Surface* s) {
   if (s->dmabuf_buffer != nullptr) {
     ReleaseDmabuf(s->dmabuf_buffer);
     s->dmabuf_buffer = nullptr;
+  }
+  if (s->viewport != nullptr) {
+    s->viewport->surface = nullptr;  // later requests raise no_surface
+    s->viewport = nullptr;
   }
   pixman_region32_fini(&s->input);
   surfaces.erase(std::remove(surfaces.begin(), surfaces.end(), s), surfaces.end());
@@ -1267,6 +1306,14 @@ void CompositorImpl::PublishSnapshot() {
     item.y = y;
     item.w = s->width();
     item.h = s->height();
+    if (s->source_w > 0 && s->buffer_width > 0 && s->buffer_height > 0) {
+      // Source rectangle: surface-local units before scaling -> buffer pixels.
+      const double sc = std::max(1, s->scale);
+      item.u0 = static_cast<float>(s->source_x * sc / s->buffer_width);
+      item.v0 = static_cast<float>(s->source_y * sc / s->buffer_height);
+      item.u1 = static_cast<float>((s->source_x + s->source_w) * sc / s->buffer_width);
+      item.v1 = static_cast<float>((s->source_y + s->source_h) * sc / s->buffer_height);
+    }
     snap->items.push_back(std::move(item));
   });
   {

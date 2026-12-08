@@ -21,6 +21,7 @@
 
 #include "linux-dmabuf-v1-server-protocol.h"
 #include "server-decoration-server-protocol.h"
+#include "viewporter-server-protocol.h"
 #include "wnv_compositor.h"
 #include "xdg-decoration-unstable-v1-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
@@ -38,6 +39,7 @@ constexpr int kSeatVersion = 7;
 constexpr int kXdgWmBaseVersion = 5;
 constexpr int kDmabufVersion = 4;
 constexpr int kDataDeviceManagerVersion = 3;
+constexpr int kViewporterVersion = 1;
 
 constexpr uint64_t kDrmFormatModInvalid = 0x00ffffffffffffffULL;
 constexpr uint64_t kDrmFormatModLinear = 0;
@@ -110,6 +112,9 @@ struct DrawItem {
   std::shared_ptr<DmabufContent> dmabuf;
   // Destination rectangle in output logical coordinates.
   double x = 0, y = 0, w = 0, h = 0;
+  // Sampled part of the buffer (wp_viewport source), normalized to 0..1 with
+  // the origin at the top-left of the buffer contents.
+  float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
 };
 
 struct Snapshot {
@@ -145,6 +150,7 @@ struct XdgSurface;
 struct Subsurface;
 struct DmabufBuffer;
 struct DataSource;
+struct Viewport;
 
 enum class SurfaceRole { kNone, kXdg, kSubsurface, kCursor };
 
@@ -183,6 +189,11 @@ struct SurfaceState {
   bool input_infinite = true;
   pixman_region32_t input;
   wl_list frame_callbacks;  // wl_resource links
+  // wp_viewport source rectangle and destination size; a width of -1 unsets.
+  bool has_viewport_source = false;
+  double source_x = 0, source_y = 0, source_w = -1, source_h = -1;
+  bool has_viewport_destination = false;
+  int32_t destination_w = -1, destination_h = -1;
 
   void SetBuffer(wl_resource* b);
   void Reset();
@@ -211,6 +222,12 @@ struct Surface {
   pixman_region32_t input;
   bool entered_output = false;
 
+  // wp_viewport: crop (source, surface-local coordinates before scaling) and
+  // scale (destination size). A width of -1 means unset.
+  Viewport* viewport = nullptr;
+  double source_x = 0, source_y = 0, source_w = -1, source_h = -1;
+  int32_t destination_w = -1, destination_h = -1;
+
   SurfaceRole role = SurfaceRole::kNone;
   XdgSurface* xdg = nullptr;
   Subsurface* subsurface = nullptr;  // when this surface is a subsurface
@@ -223,8 +240,24 @@ struct Surface {
   double global_x = 0, global_y = 0;
   bool visible = false;
 
-  int width() const { return scale > 0 ? buffer_width / scale : buffer_width; }
-  int height() const { return scale > 0 ? buffer_height / scale : buffer_height; }
+  // Size in surface-local coordinates: the viewport destination, else the
+  // (integer) source size, else the buffer size divided by the buffer scale.
+  int width() const {
+    if (destination_w > 0) return destination_w;
+    if (source_w > 0) return static_cast<int>(source_w);
+    return scale > 0 ? buffer_width / scale : buffer_width;
+  }
+  int height() const {
+    if (destination_h > 0) return destination_h;
+    if (source_h > 0) return static_cast<int>(source_h);
+    return scale > 0 ? buffer_height / scale : buffer_height;
+  }
+  bool has_viewport_transform() const { return destination_w > 0 || source_w > 0; }
+};
+
+struct Viewport {
+  wl_resource* resource = nullptr;
+  Surface* surface = nullptr;  // nulled when the surface dies first
 };
 
 struct Subsurface {
@@ -544,6 +577,10 @@ class CompositorImpl {
   wl_global* dmabuf_global = nullptr;
   bool InitDmabuf();
 
+  // wp_viewporter.
+  wl_global* viewporter_global = nullptr;
+  bool InitViewporter();
+
   // Decorations.
   wl_global* xdg_decoration_global = nullptr;
   wl_global* kde_decoration_global = nullptr;
@@ -558,6 +595,9 @@ CompositorImpl* CompositorFromResource(wl_resource* r);
 Surface* SurfaceFromResource(wl_resource* r);
 DmabufBuffer* DmabufBufferFromResource(wl_resource* r);
 bool InitXdgShell(CompositorImpl* comp);
+// Checks the applied viewport state against the buffer; posts the protocol
+// error and returns false when it is invalid.
+bool ValidateViewport(Surface* s);
 int CreateSealedMemfd(const char* name, const void* data, size_t size);
 
 template <typename F>

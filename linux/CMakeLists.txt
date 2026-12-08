@@ -46,6 +46,7 @@ set(WNV_PROTOCOLS
   linux-dmabuf-v1
   xdg-decoration-unstable-v1
   server-decoration
+  viewporter
 )
 set(WNV_PROTOCOL_SOURCES "")
 foreach(proto ${WNV_PROTOCOLS})
@@ -71,6 +72,7 @@ list(APPEND PLUGIN_SOURCES
   "wnv_data_device.cc"
   "wnv_dmabuf.cc"
   "wnv_renderer.cc"
+  "wnv_viewporter.cc"
   ${WNV_PROTOCOL_SOURCES}
 )
 
