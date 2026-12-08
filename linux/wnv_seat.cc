@@ -472,7 +472,11 @@ void CompositorImpl::UpdateCursor() {
     img.kind = CursorImage::Kind::kImage;
     img.width = c->width;
     img.height = c->height;
-    img.scale = std::max(1, cursor_surface->scale);
+    // Buffer scale, or the wp_viewport destination size (clients such as mpv
+    // size HiDPI cursors that way).
+    const int logical_w = cursor_surface->width();
+    img.scale = logical_w > 0 ? static_cast<double>(c->width) / logical_w
+                              : std::max(1, cursor_surface->scale);
     img.hotspot_x = cursor_hotspot_x;
     img.hotspot_y = cursor_hotspot_y;
     img.pixels.resize(static_cast<size_t>(c->width) * c->height * 4);
