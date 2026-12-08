@@ -1,3 +1,12 @@
+## 0.0.3
+
+* Fix a crash of the host app (SIGFPE in GDK) as soon as the pointer
+  entered a GTK 4 app such as GNOME Maps. GTK 4 shows its cursor at a
+  non-integer scale through `wp_viewport`; such cursors are now resampled
+  to the output scale, since GDK only takes integer cursor scales.
+* `wl_surface.offset` is no longer reset by the following `attach`, and it
+  moves the hotspot of pointer surfaces as the protocol requires.
+
 ## 0.0.2
 
 * Add `wp_viewporter` (surface crop and scale). mpv requires it for its

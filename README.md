@@ -8,11 +8,11 @@ A Linux-only Flutter plugin that embeds native Wayland applications in a
 Flutter app, a "platform view" for Linux desktop.
 
 It runs a small **nested Wayland compositor** inside the Flutter process. You
-start any Wayland client (WebKitGTK, mpv, GTK/Qt apps, MiniBrowser…) against
-that compositor's socket, and its windows are composited into a **Flutter
-`Texture`**. Mouse, wheel/trackpad, touch and keyboard input on the widget is
-forwarded to the client as real Wayland input events. Passthrough can be
-switched off at runtime.
+start any Wayland client (WebKitGTK, mpv, GNOME Maps, GTK/Qt apps,
+MiniBrowser…) against that compositor's socket, and its windows are
+composited into a **Flutter `Texture`**. Mouse, wheel/trackpad, touch and
+keyboard input on the widget is forwarded to the client as real Wayland
+input events. Passthrough can be switched off at runtime.
 
 ![WebKitGTK embedded in a Flutter Linux app, with a Flutter overlay on top](https://raw.githubusercontent.com/Predidit/wayland_native_view/main/doc/screenshot.png)
 
