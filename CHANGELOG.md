@@ -1,3 +1,21 @@
+## 0.0.4
+
+* Composition moved off Flutter's raster thread to a dedicated render thread
+  with its own EGL context, which shares no objects with Flutter's. Uploads
+  and drawing no longer lengthen Flutter's frames, and Flutter always shows
+  the newest finished frame. Frames are handed over as EGLImages, so EGL must
+  offer `EGL_KHR_gl_texture_2D_image` and Flutter's context
+  `GL_OES_EGL_image` (Mesa provides both).
+* If Flutter replaces its EGL context, client textures are kept and only the
+  output images are imported again. A change of EGL display is not supported.
+* SHM clients: only damaged rectangles are copied and uploaded, and complex
+  damage collapses to its bounding box instead of the whole buffer.
+* Redraws are limited to damage, and opaque surfaces skip what they cover.
+  Commits that change nothing visible no longer cause a redraw.
+* Widget input reaches the compositor through `dart:ffi` instead of a
+  message channel. Plain motion is flushed to clients once per main-loop
+  iteration instead of once per event.
+
 ## 0.0.3
 
 * Fix a crash of the host app (SIGFPE in GDK) as soon as the pointer
