@@ -87,7 +87,7 @@ const String kTestPageHtml = r'''
   document.addEventListener('contextmenu', (e) => { state.right++; e.preventDefault(); sync(); });
   document.getElementById('input').addEventListener('input', (e) => { state.text = e.target.value; sync(); });
   window.addEventListener('scroll', () => { state.scroll = Math.round(window.scrollY); sync(); });
-  document.addEventListener('mousemove', (e) => { state.mouse = e.clientX + ',' + e.clientY; });
+  document.addEventListener('mousemove', (e) => { state.mouse = e.clientX + ',' + e.clientY; sync(); });
   // Page focus follows the embedded window's activation (keyboard focus).
   window.addEventListener('focus', () => { state.focus = 1; sync(); });
   window.addEventListener('blur', () => { state.focus = 0; sync(); });

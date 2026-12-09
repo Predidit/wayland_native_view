@@ -1,6 +1,3 @@
-// wl_data_device_manager: clipboard (selection) between the nested clients.
-// Drag and drop is not supported; drags are cancelled immediately.
-
 #include <unistd.h>
 
 #include <algorithm>
@@ -10,10 +7,6 @@
 namespace wnv {
 
 namespace {
-
-// ---------------------------------------------------------------------------
-// wl_data_offer
-// ---------------------------------------------------------------------------
 
 DataOffer* OfferFromResource(wl_resource* r) {
   return static_cast<DataOffer*>(wl_resource_get_user_data(r));
@@ -45,10 +38,6 @@ void OfferResourceDestroyed(wl_resource* r) {
   delete offer;
 }
 
-// ---------------------------------------------------------------------------
-// wl_data_source
-// ---------------------------------------------------------------------------
-
 DataSource* SourceFromResource(wl_resource* r) {
   return static_cast<DataSource*>(wl_resource_get_user_data(r));
 }
@@ -60,10 +49,7 @@ void SourceOffer(wl_client*, wl_resource* r, const char* mime_type) {
 
 void SourceDestroy(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 
-void SourceSetActions(wl_client*, wl_resource* r, uint32_t actions) {
-  DataSource* src = SourceFromResource(r);
-  if (src != nullptr) src->actions = actions;
-}
+void SourceSetActions(wl_client*, wl_resource*, uint32_t) {}
 
 const struct wl_data_source_interface kSourceImpl = {
     SourceOffer,
@@ -78,10 +64,7 @@ void SourceResourceDestroyed(wl_resource* r) {
   delete src;
 }
 
-// ---------------------------------------------------------------------------
-// wl_data_device
-// ---------------------------------------------------------------------------
-
+// Drag-and-drop is unsupported; cancel rather than leaving the client waiting.
 void DeviceStartDrag(wl_client*, wl_resource*, wl_resource* source_res,
                      wl_resource*, wl_resource*, uint32_t) {
   if (source_res != nullptr) wl_data_source_send_cancelled(source_res);
@@ -104,10 +87,6 @@ const struct wl_data_device_interface kDeviceImpl = {
 void DeviceResourceDestroyed(wl_resource* r) {
   wl_list_remove(wl_resource_get_link(r));
 }
-
-// ---------------------------------------------------------------------------
-// wl_data_device_manager
-// ---------------------------------------------------------------------------
 
 void ManagerCreateDataSource(wl_client* client, wl_resource* r, uint32_t id) {
   auto* comp = static_cast<CompositorImpl*>(wl_resource_get_user_data(r));
@@ -190,7 +169,6 @@ void CompositorImpl::SendSelection(wl_client* client) {
     if (res == nullptr) continue;
     auto* offer = new DataOffer();
     offer->comp = this;
-    offer->resource = res;
     offer->source = selection;
     offers.push_back(offer);
     wl_resource_set_implementation(res, &kOfferImpl, offer, OfferResourceDestroyed);

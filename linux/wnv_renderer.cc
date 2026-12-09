@@ -1,19 +1,23 @@
-// Raster-thread side: composites the client surfaces of the latest snapshot
-// into a GL texture handed to Flutter.
-//
-// Rendering happens in a private EGL context that shares objects with
-// Flutter's context, so none of Flutter's cached GL state is disturbed. A
-// fence makes Flutter's context wait (on the GPU) for our draw calls.
-
 #include "wnv_renderer.h"
 
 #include <cairo.h>
 
+#include <pthread.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <thread>
+#include <utility>
 #include <vector>
 
-#include "wnv_internal.h"
+#include "linux-dmabuf-v1-server-protocol.h"
+#include "wnv_render_bridge.h"
 
 namespace wnv {
 
@@ -55,73 +59,149 @@ GLuint CompileShader(GLenum type, const char* header, const char* body) {
   if (!ok) {
     char log[1024] = {0};
     glGetShaderInfoLog(shader, sizeof(log) - 1, nullptr, log);
-    WNV_WARN("shader compile failed: %s", log);
+    g_warning("[wayland_native_view] shader compile failed: %s", log);
     glDeleteShader(shader);
     return 0;
   }
   return shader;
 }
 
+// Imported names of finalized textures, deleted by the next Populate in their Flutter context.
+std::mutex g_orphans_mu;
+std::vector<std::pair<EGLContext, GLuint>> g_orphans;
+
+void DeleteOrphans(EGLContext current) {
+  std::vector<GLuint> names;
+  {
+    std::lock_guard<std::mutex> lock(g_orphans_mu);
+    auto keep = g_orphans.begin();
+    for (const auto& orphan : g_orphans) {
+      if (orphan.first == current) names.push_back(orphan.second);
+      else *keep++ = orphan;
+    }
+    g_orphans.erase(keep, g_orphans.end());
+  }
+  if (!names.empty()) glDeleteTextures(static_cast<GLsizei>(names.size()), names.data());
+}
+
 }  // namespace
 
+// Composites on its own thread and EGL context, which shares no objects with Flutter's. Outputs
+// rotate between shown, ready and free, reach Flutter as EGLImages and are fenced both ways.
 class Renderer {
  public:
-  explicit Renderer(std::shared_ptr<RenderBridge> bridge) : bridge_(std::move(bridge)) {}
+  // Unthreaded renderers are driven by calling RenderPending() (tests).
+  explicit Renderer(std::shared_ptr<RenderBridge> bridge, bool threaded = true)
+      : bridge_(std::move(bridge)), threaded_(threaded) {}
   ~Renderer();
 
+  // Raster thread, with Flutter's context current.
   gboolean Populate(uint32_t* target, uint32_t* name, uint32_t* width,
                     uint32_t* height, GError** error);
 
+  // Fails if the context cannot be created, or if a later call passes another display.
+  bool EnsureContext(EGLDisplay display, EGLContext flutter);
+
+  // Render thread, with context() current. Returns false when GL setup fails.
+  bool RenderPending();
+
+  EGLDisplay display() const { return display_; }
+  EGLContext context() const { return context_; }
+  EGLSurface surface() const { return pbuffer_; }
+
  private:
-  bool EnsureContext(EGLDisplay display, EGLContext share);
+  struct Output {
+    GLuint tex = 0;
+    EGLImageKHR image = EGL_NO_IMAGE_KHR;  // exported from tex
+    uint64_t image_gen = 0;  // changes whenever image is replaced
+    int w = 0, h = 0;
+    bool valid = false;  // holds a complete frame
+    uint64_t seq = 0;
+    EGLSyncKHR rendered = EGL_NO_SYNC_KHR;  // our context, after drawing
+    EGLSyncKHR released = EGL_NO_SYNC_KHR;  // Flutter's context, when it stopped showing it
+  };
+  struct Import {  // an output's image as a texture in Flutter's context
+    GLuint tex = 0;
+    uint64_t image_gen = 0;
+  };
+
+  void Run();
   bool EnsureProgram();
-  bool EnsureOutput(int w, int h);
+  bool EnsureOutput(Output& out, int w, int h);
   void DrainGraveyard();
-  void Render(const Snapshot& snap);
-  GLuint ShmTexture(ShmContent* c);
+  void Render(const Snapshot& snap, const DamageRegion& damage, Output& out);
+  GLuint ShmTexture(const DrawItem& item);
   GLuint DmabufTexture(DmabufContent* c);
-  void Capture(const std::string& path);
+  void Capture(const std::string& path, const Output& out);
   void DeleteGlObjects();
+  void Fail();
+  void ImportOutput(Import& import, EGLImageKHR image, uint64_t image_gen);
+  void ReleaseImports();
 
   std::shared_ptr<RenderBridge> bridge_;
+  const bool threaded_;
+  // Set once by EnsureContext before the render thread starts.
   EGLDisplay display_ = EGL_NO_DISPLAY;
   EGLContext context_ = EGL_NO_CONTEXT;
-  EGLContext share_ = EGL_NO_CONTEXT;
   EGLSurface pbuffer_ = EGL_NO_SURFACE;
-  bool failed_ = false;
-  bool gles_ = true;
-  int gl_version_ = 20;
-  bool unpack_subimage_ = false;
-  bool has_egl_image_ = false;
+  EGLenum api_ = EGL_OPENGL_ES_API;  // the bound client API is per thread
+  std::thread thread_;
+  bool stop_ = false;  // guarded by bridge_->mu
+  std::atomic<bool> failed_{false};
 
+  // Raster-thread state.
+  bool warned_ = false;
+  EGLContext flutter_ = EGL_NO_CONTEXT;  // where imports_ live
+  Import imports_[kOutputCount];
+
+  // Render-thread state.
+  bool has_egl_image_ = false;
   GLuint program_ = 0;
   GLuint vbo_ = 0;
   GLint a_pos_ = -1, a_uv_ = -1;
   GLint u_tex_ = -1, u_swizzle_ = -1, u_opaque_ = -1;
-
   GLuint fbo_ = 0;
-  GLuint out_tex_[2] = {0, 0};
-  int out_w_ = 0, out_h_ = 0;
-  int current_ = 0;
-  uint64_t rendered_seq_ = 0;
+  bool drawn_any_ = false;
+  uint64_t drawn_seq_ = 0;
+  uint64_t image_gen_ = 0;
+  int latest_ = -1;  // most recently drawn output
   bool warned_import_ = false;
+
+  // Only the render thread writes an output's texture, size and contents, and only while it is
+  // neither shown nor ready; roles and fences change under frame_mu_.
+  std::mutex frame_mu_;
+  std::condition_variable frame_cv_;
+  Output outputs_[kOutputCount];
+  int shown_ = -1;
+  int ready_ = -1;
+  bool missed_ = false;  // Flutter asked for a frame before the newest snapshot was drawn
 };
 
 Renderer::~Renderer() {
-  if (context_ == EGL_NO_CONTEXT) return;
-  // Clean up with our own context on whatever thread finalizes the texture.
-  EGLDisplay prev_display = eglGetCurrentDisplay();
-  EGLContext prev_context = eglGetCurrentContext();
-  EGLSurface prev_draw = eglGetCurrentSurface(EGL_DRAW);
-  EGLSurface prev_read = eglGetCurrentSurface(EGL_READ);
-  if (eglMakeCurrent(display_, pbuffer_, pbuffer_, context_)) {
-    DeleteGlObjects();
-    if (prev_context != EGL_NO_CONTEXT) {
-      eglMakeCurrent(prev_display, prev_draw, prev_read, prev_context);
-    } else {
-      eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+  ReleaseImports();
+  if (thread_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(bridge_->mu);
+      stop_ = true;
+    }
+    bridge_->wake.notify_all();
+    thread_.join();
+  } else if (context_ != EGL_NO_CONTEXT) {
+    // Unthreaded: clean up with our own context on the calling thread.
+    const EGLDisplay prev_display = eglGetCurrentDisplay();
+    const EGLContext prev_context = eglGetCurrentContext();
+    const EGLSurface prev_draw = eglGetCurrentSurface(EGL_DRAW);
+    const EGLSurface prev_read = eglGetCurrentSurface(EGL_READ);
+    if (eglMakeCurrent(display_, pbuffer_, pbuffer_, context_)) {
+      DeleteGlObjects();
+      if (prev_context != EGL_NO_CONTEXT) {
+        eglMakeCurrent(prev_display, prev_draw, prev_read, prev_context);
+      } else {
+        eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+      }
     }
   }
+  if (context_ == EGL_NO_CONTEXT) return;
   if (pbuffer_ != EGL_NO_SURFACE) eglDestroySurface(display_, pbuffer_);
   eglDestroyContext(display_, context_);
 }
@@ -131,33 +211,40 @@ void Renderer::DeleteGlObjects() {
   if (program_ != 0) glDeleteProgram(program_);
   if (vbo_ != 0) glDeleteBuffers(1, &vbo_);
   if (fbo_ != 0) glDeleteFramebuffers(1, &fbo_);
-  for (GLuint& t : out_tex_) {
-    if (t != 0) glDeleteTextures(1, &t);
-    t = 0;
-  }
   program_ = vbo_ = fbo_ = 0;
+  const EglProcs& egl = GetEglProcs();
+  std::lock_guard<std::mutex> lock(frame_mu_);
+  for (Output& out : outputs_) {
+    if (out.image != EGL_NO_IMAGE_KHR) egl.destroy_image(display_, out.image);
+    if (out.tex != 0) glDeleteTextures(1, &out.tex);
+    for (EGLSyncKHR* sync : {&out.rendered, &out.released}) {
+      if (*sync != EGL_NO_SYNC_KHR) egl.destroy_sync(display_, *sync);
+      *sync = EGL_NO_SYNC_KHR;
+    }
+    out = Output();
+  }
+  shown_ = ready_ = -1;
 }
 
-bool Renderer::EnsureContext(EGLDisplay display, EGLContext share) {
-  if (context_ != EGL_NO_CONTEXT) {
-    if (share == share_ && display == display_) return true;
-    WNV_WARN("Flutter's GL context changed; recreating the compositor context");
-    // Objects of the old share group cannot be reused.
-    eglDestroyContext(display_, context_);
-    context_ = EGL_NO_CONTEXT;
-    program_ = vbo_ = fbo_ = 0;
-    out_tex_[0] = out_tex_[1] = 0;
-    out_w_ = out_h_ = 0;
+bool Renderer::EnsureContext(EGLDisplay display, EGLContext flutter) {
+  // EGLImages belong to one display.
+  if (context_ != EGL_NO_CONTEXT) return display == display_;
+  const char* exts = eglQueryString(display, EGL_EXTENSIONS);
+  auto has = [exts](const char* name) { return exts != nullptr && strstr(exts, name) != nullptr; };
+  const EglProcs& egl = GetEglProcs();
+  if (!has("EGL_KHR_gl_texture_2D_image") || egl.create_image == nullptr ||
+      egl.destroy_image == nullptr) {
+    g_warning("[wayland_native_view] EGL_KHR_gl_texture_2D_image is required");
+    return false;
   }
   display_ = display;
-  share_ = share;
 
   EGLint client_type = EGL_OPENGL_ES_API;
   EGLint client_version = 2;
   EGLint config_id = 0;
-  eglQueryContext(display, share, EGL_CONTEXT_CLIENT_TYPE, &client_type);
-  eglQueryContext(display, share, EGL_CONTEXT_CLIENT_VERSION, &client_version);
-  eglQueryContext(display, share, EGL_CONFIG_ID, &config_id);
+  eglQueryContext(display, flutter, EGL_CONTEXT_CLIENT_TYPE, &client_type);
+  eglQueryContext(display, flutter, EGL_CONTEXT_CLIENT_VERSION, &client_version);
+  eglQueryContext(display, flutter, EGL_CONFIG_ID, &config_id);
 
   EGLConfig config = EGL_NO_CONFIG_KHR;
   if (config_id != 0) {
@@ -169,38 +256,68 @@ bool Renderer::EnsureContext(EGLDisplay display, EGLContext share) {
   }
 
   const EGLenum prev_api = eglQueryAPI();
-  eglBindAPI(static_cast<EGLenum>(client_type));
+  api_ = static_cast<EGLenum>(client_type);
+  eglBindAPI(api_);
   std::vector<EGLint> attribs;
   if (client_type == EGL_OPENGL_ES_API) {
     attribs.push_back(EGL_CONTEXT_CLIENT_VERSION);
     attribs.push_back(client_version > 0 ? client_version : 2);
   }
   attribs.push_back(EGL_NONE);
-  context_ = eglCreateContext(display, config, share, attribs.data());
+  context_ = eglCreateContext(display, config, EGL_NO_CONTEXT, attribs.data());
   eglBindAPI(prev_api);
   if (context_ == EGL_NO_CONTEXT) {
-    WNV_WARN("eglCreateContext failed: 0x%x", eglGetError());
+    g_warning("[wayland_native_view] eglCreateContext failed: 0x%x", eglGetError());
     return false;
   }
 
-  // Prefer surfaceless; fall back to a tiny pbuffer.
-  const char* exts = eglQueryString(display, EGL_EXTENSIONS);
-  if ((exts == nullptr || strstr(exts, "EGL_KHR_surfaceless_context") == nullptr) &&
-      config != EGL_NO_CONFIG_KHR) {
+  if (!has("EGL_KHR_surfaceless_context") && config != EGL_NO_CONFIG_KHR) {
     const EGLint pb_attribs[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
     pbuffer_ = eglCreatePbufferSurface(display, config, pb_attribs);
   }
+  if (threaded_) thread_ = std::thread(&Renderer::Run, this);
   return true;
+}
+
+void Renderer::Fail() {
+  {
+    std::lock_guard<std::mutex> lock(frame_mu_);
+    failed_ = true;
+  }
+  frame_cv_.notify_all();
+}
+
+void Renderer::Run() {
+  pthread_setname_np(pthread_self(), "wnv-render");
+  eglBindAPI(api_);
+  if (!eglMakeCurrent(display_, pbuffer_, pbuffer_, context_)) {
+    g_warning("[wayland_native_view] render thread eglMakeCurrent failed: 0x%x", eglGetError());
+    Fail();
+    eglReleaseThread();
+    return;
+  }
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lock(bridge_->mu);
+      bridge_->wake.wait(lock, [&] {
+        if (stop_) return true;
+        if (failed_) return false;
+        const uint64_t seq = bridge_->snapshot ? bridge_->snapshot->seq : 0;
+        return !drawn_any_ || seq != drawn_seq_ || !bridge_->capture_path.empty();
+      });
+      if (stop_) break;
+    }
+    if (!RenderPending()) Fail();
+  }
+  DeleteGlObjects();
+  eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+  eglReleaseThread();
 }
 
 bool Renderer::EnsureProgram() {
   if (program_ != 0) return true;
-  gles_ = !epoxy_is_desktop_gl();
-  gl_version_ = epoxy_gl_version();
-  unpack_subimage_ = !gles_ || gl_version_ >= 30 ||
-                     epoxy_has_gl_extension("GL_EXT_unpack_subimage");
   has_egl_image_ = epoxy_has_gl_extension("GL_OES_EGL_image");
-  const char* header = gles_ ? "#version 100\n" : "#version 120\n";
+  const char* header = epoxy_is_desktop_gl() ? "#version 120\n" : "#version 100\n";
   GLuint vs = CompileShader(GL_VERTEX_SHADER, header, kVertexShader);
   GLuint fs = CompileShader(GL_FRAGMENT_SHADER, header, kFragmentShader);
   if (vs == 0 || fs == 0) return false;
@@ -215,7 +332,7 @@ bool Renderer::EnsureProgram() {
   GLint ok = 0;
   glGetProgramiv(program_, GL_LINK_STATUS, &ok);
   if (!ok) {
-    WNV_WARN("program link failed");
+    g_warning("[wayland_native_view] program link failed");
     glDeleteProgram(program_);
     program_ = 0;
     return false;
@@ -230,19 +347,37 @@ bool Renderer::EnsureProgram() {
   return true;
 }
 
-bool Renderer::EnsureOutput(int w, int h) {
-  if (w == out_w_ && h == out_h_ && out_tex_[0] != 0) return true;
-  for (GLuint& t : out_tex_) {
-    if (t == 0) glGenTextures(1, &t);
-    glBindTexture(GL_TEXTURE_2D, t);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+bool Renderer::EnsureOutput(Output& out, int w, int h) {
+  if (w == out.w && h == out.h && out.tex != 0) return true;
+  // Respecifying the texture would orphan its image, so replace both. Flutter's import of the
+  // old image keeps that storage alive until Populate replaces the import.
+  const EglProcs& egl = GetEglProcs();
+  if (out.image != EGL_NO_IMAGE_KHR) egl.destroy_image(display_, out.image);
+  if (out.tex != 0) glDeleteTextures(1, &out.tex);
+  out.image = EGL_NO_IMAGE_KHR;
+  out.valid = false;
+  glGenTextures(1, &out.tex);
+  glBindTexture(GL_TEXTURE_2D, out.tex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  const EGLint attribs[] = {EGL_GL_TEXTURE_LEVEL_KHR, 0, EGL_NONE};
+  out.image = egl.create_image(display_, context_, EGL_GL_TEXTURE_2D_KHR,
+                               reinterpret_cast<EGLClientBuffer>(static_cast<uintptr_t>(out.tex)),
+                               attribs);
+  if (out.image == EGL_NO_IMAGE_KHR) {
+    g_warning("[wayland_native_view] exporting an output texture failed: 0x%x", eglGetError());
+    glDeleteTextures(1, &out.tex);
+    out.tex = 0;
+    out.w = out.h = 0;
+    return false;
   }
-  out_w_ = w;
-  out_h_ = h;
+  out.image_gen = ++image_gen_;
+  out.w = w;
+  out.h = h;
   return true;
 }
 
@@ -260,9 +395,33 @@ void Renderer::DrainGraveyard() {
   for (auto& img : images) GetEglProcs().destroy_image(img.first, img.second);
 }
 
-GLuint Renderer::ShmTexture(ShmContent* c) {
-  std::lock_guard<std::mutex> lock(c->mu);
-  if (c->width <= 0 || c->height <= 0 || c->pixels.empty()) return 0;
+GLuint Renderer::ShmTexture(const DrawItem& item) {
+  ShmContent* c = item.shm.get();
+  if (c == nullptr || c->width <= 0 || c->height <= 0 || item.shm_version == 0) return 0;
+  if (c->uploaded_version == item.shm_version) return c->tex;
+  // A stale snapshot cannot roll a shared texture back from a newer version.
+  if (c->uploaded_version > item.shm_version) return 0;
+
+  // Full patches supersede earlier deltas, but never sample beyond this snapshot.
+  size_t first = 0;
+  for (size_t i = 0; i < item.shm_uploads.size(); ++i) {
+    const auto& p = item.shm_uploads[i];
+    if (p->version > c->uploaded_version && p->version <= item.shm_version && p->full) {
+      first = i;
+    }
+  }
+  uint64_t version = c->uploaded_version;
+  bool initialized = c->uploaded_version != 0;
+  for (size_t i = first; i < item.shm_uploads.size(); ++i) {
+    const auto& p = item.shm_uploads[i];
+    if (p->version <= version || p->version > item.shm_version) continue;
+    // Pending is cumulative. Missing deltas must not be acknowledged or drawn.
+    if (!p->full && (!initialized || p->version != version + 1)) return 0;
+    initialized = true;
+    version = p->version;
+  }
+  if (!initialized || version != item.shm_version) return 0;
+
   if (c->tex == 0) {
     glGenTextures(1, &c->tex);
     glBindTexture(GL_TEXTURE_2D, c->tex);
@@ -274,32 +433,29 @@ GLuint Renderer::ShmTexture(ShmContent* c) {
     glBindTexture(GL_TEXTURE_2D, c->tex);
   }
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-  if (c->tex_w != c->width || c->tex_h != c->height) {
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, c->width, c->height, 0, GL_RGBA,
-                 GL_UNSIGNED_BYTE, c->pixels.data());
-    c->tex_w = c->width;
-    c->tex_h = c->height;
-  } else if (c->uploaded_version != c->version) {
-    const bool partial = !c->dirty_full && unpack_subimage_ &&
-                         c->dirty_x1 > c->dirty_x0 && c->dirty_y1 > c->dirty_y0;
-    if (partial) {
-      glPixelStorei(GL_UNPACK_ROW_LENGTH, c->width);
-      glPixelStorei(GL_UNPACK_SKIP_PIXELS, c->dirty_x0);
-      glPixelStorei(GL_UNPACK_SKIP_ROWS, c->dirty_y0);
-      glTexSubImage2D(GL_TEXTURE_2D, 0, c->dirty_x0, c->dirty_y0,
-                      c->dirty_x1 - c->dirty_x0, c->dirty_y1 - c->dirty_y0, GL_RGBA,
-                      GL_UNSIGNED_BYTE, c->pixels.data());
-      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-      glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-      glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+  for (size_t i = first; i < item.shm_uploads.size(); ++i) {
+    const auto& p = item.shm_uploads[i];
+    if (p->version <= c->uploaded_version || p->version > item.shm_version) continue;
+    if (c->uploaded_version == 0) {
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, c->width, c->height, 0, GL_RGBA,
+                   GL_UNSIGNED_BYTE, p->pixels.data());
     } else {
-      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, c->width, c->height, GL_RGBA,
-                      GL_UNSIGNED_BYTE, c->pixels.data());
+      // Packed rows also work on GLES 2 without EXT_unpack_subimage.
+      for (const auto& r : p->rects) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, r.x, r.y, r.width, r.height, GL_RGBA,
+                       GL_UNSIGNED_BYTE, p->pixels.data() + r.offset);
+      }
     }
+    c->uploaded_version = p->version;
   }
-  c->uploaded_version = c->version;
-  c->dirty_full = false;
-  c->dirty_x0 = c->dirty_y0 = c->dirty_x1 = c->dirty_y1 = 0;
+  {
+    // Lock shared metadata after GL consumes pixels, never across driver calls or copies.
+    std::lock_guard<std::mutex> lock(c->mu);
+    size_t retired = 0;
+    while (retired < c->pending.size() &&
+           c->pending[retired]->version <= c->uploaded_version) ++retired;
+    c->pending.erase(c->pending.begin(), c->pending.begin() + retired);
+  }
   return c->tex;
 }
 
@@ -310,9 +466,10 @@ GLuint Renderer::DmabufTexture(DmabufContent* c) {
   if (image == EGL_NO_IMAGE_KHR) {
     c->import_failed = true;
     if (!warned_import_) {
-      WNV_WARN("dmabuf import failed (format 0x%08x, modifier 0x%016llx): 0x%x",
-               c->attribs.format, static_cast<unsigned long long>(c->attribs.modifier),
-               eglGetError());
+      g_warning("[wayland_native_view] dmabuf import failed "
+                "(format 0x%08x, modifier 0x%016llx): 0x%x",
+                c->attribs.format, static_cast<unsigned long long>(c->attribs.modifier),
+                eglGetError());
       warned_import_ = true;
     }
     return 0;
@@ -329,19 +486,22 @@ GLuint Renderer::DmabufTexture(DmabufContent* c) {
   return c->tex;
 }
 
-void Renderer::Render(const Snapshot& snap) {
-  current_ ^= 1;
+void Renderer::Render(const Snapshot& snap, const DamageRegion& damage, Output& out) {
+  const int width = out.w, height = out.h;
+  DamageRegion repaint = damage;
+  if (!out.valid) {
+    repaint.Clear();
+    repaint.Add(0, 0, width, height);
+  }
+  pixman_region32_intersect_rect(&repaint.region, &repaint.region, 0, 0, width, height);
   glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
-  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                         out_tex_[current_], 0);
-  glViewport(0, 0, out_w_, out_h_);
-  glDisable(GL_SCISSOR_TEST);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, out.tex, 0);
+  out.valid = true;
+  if (repaint.empty()) return;
+  glViewport(0, 0, width, height);
+  glEnable(GL_SCISSOR_TEST);
   glDisable(GL_DEPTH_TEST);
-  glClearColor(snap.bg[0], snap.bg[1], snap.bg[2], snap.bg[3]);
-  glClear(GL_COLOR_BUFFER_BIT);
-  glEnable(GL_BLEND);
   glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-
   glUseProgram(program_);
   glActiveTexture(GL_TEXTURE0);
   glUniform1i(u_tex_, 0);
@@ -353,64 +513,98 @@ void Renderer::Render(const Snapshot& snap) {
   glVertexAttribPointer(static_cast<GLuint>(a_uv_), 2, GL_FLOAT, GL_FALSE,
                         4 * sizeof(float), reinterpret_cast<void*>(2 * sizeof(float)));
 
+  struct Prepared {
+    double x0, y0, x1, y1;
+    GLuint texture = 0;
+    bool ready = false;
+  };
+  std::vector<Prepared> prepared;
+  prepared.reserve(snap.items.size());
   for (const DrawItem& item : snap.items) {
-    GLuint tex = 0;
-    float swizzle = 0, opaque = 0;
-    bool y_invert = false;
-    if (item.dmabuf) {
-      tex = DmabufTexture(item.dmabuf.get());
-      y_invert = (item.dmabuf->attribs.flags & ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT) != 0;
-      // Formats without alpha (XRGB...) are sampled with alpha = 1 already.
-    } else if (item.shm) {
-      tex = ShmTexture(item.shm.get());
-      std::lock_guard<std::mutex> lock(item.shm->mu);
-      swizzle = item.shm->swizzle ? 1.0f : 0.0f;
-      opaque = item.shm->opaque ? 1.0f : 0.0f;
-    }
-    if (tex == 0) continue;
-
-    // Snap to physical pixels; output row 0 is the top of the view.
-    const double s = snap.scale;
-    const double x0 = std::round(item.x * s), y0 = std::round(item.y * s);
-    const double x1 = std::round((item.x + item.w) * s);
-    const double y1 = std::round((item.y + item.h) * s);
-    const float l = static_cast<float>(x0 / out_w_ * 2.0 - 1.0);
-    const float r = static_cast<float>(x1 / out_w_ * 2.0 - 1.0);
-    const float t = static_cast<float>(y0 / out_h_ * 2.0 - 1.0);
-    const float b = static_cast<float>(y1 / out_h_ * 2.0 - 1.0);
-    const float u0 = item.u0, u1 = item.u1;
-    const float v0 = y_invert ? 1.0f - item.v0 : item.v0;
-    const float v1 = y_invert ? 1.0f - item.v1 : item.v1;
-    const float verts[16] = {
-        l, t, u0, v0,  //
-        r, t, u1, v0,  //
-        l, b, u0, v1,  //
-        r, b, u1, v1,  //
-    };
-    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glUniform1f(u_swizzle_, swizzle);
-    glUniform1f(u_opaque_, opaque);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    prepared.push_back({std::round(item.x * snap.scale), std::round(item.y * snap.scale),
+                       std::round((item.x + item.w) * snap.scale),
+                       std::round((item.y + item.h) * snap.scale)});
   }
-
+  auto texture = [&](size_t i) {
+    Prepared& p = prepared[i];
+    if (!p.ready) {
+      const DrawItem& item = snap.items[i];
+      p.texture = item.dmabuf ? DmabufTexture(item.dmabuf.get())
+                             : item.shm ? ShmTexture(item) : 0;
+      p.ready = true;
+    }
+    return p.texture;
+  };
+  int count = 0;
+  const pixman_box32_t* rects = pixman_region32_rectangles(&repaint.region, &count);
+  for (int rect = 0; rect < count; ++rect) {
+    const pixman_box32_t& clip = rects[rect];
+    glScissor(clip.x1, clip.y1, clip.x2 - clip.x1, clip.y2 - clip.y1);
+    size_t first = 0;
+    bool covered = false;
+    for (size_t i = snap.items.size(); i > 0; --i) {
+      const DrawItem& item = snap.items[i - 1];
+      const Prepared& p = prepared[i - 1];
+      if (!item.opaque || p.x0 > clip.x1 || p.y0 > clip.y1 ||
+          p.x1 < clip.x2 || p.y1 < clip.y2 || texture(i - 1) == 0) continue;
+      first = i - 1;
+      covered = true;
+      break;
+    }
+    if (!covered) {
+      glClearColor(snap.bg[0], snap.bg[1], snap.bg[2], snap.bg[3]);
+      glClear(GL_COLOR_BUFFER_BIT);
+    }
+    for (size_t i = first; i < snap.items.size(); ++i) {
+      const DrawItem& item = snap.items[i];
+      const Prepared& p = prepared[i];
+      if (p.x0 >= clip.x2 || p.y0 >= clip.y2 || p.x1 <= clip.x1 || p.y1 <= clip.y1) continue;
+      const GLuint tex = texture(i);
+      if (tex == 0) continue;
+      const float swizzle = item.shm && item.shm->swizzle ? 1.0f : 0.0f;
+      const float opaque = item.opaque || (item.shm && item.shm->opaque) ? 1.0f : 0.0f;
+      if (opaque > 0.5f) glDisable(GL_BLEND);
+      else glEnable(GL_BLEND);
+      const bool y_invert = item.dmabuf &&
+          (item.dmabuf->attribs.flags & ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT) != 0;
+      const float l = static_cast<float>(p.x0 / width * 2.0 - 1.0);
+      const float r = static_cast<float>(p.x1 / width * 2.0 - 1.0);
+      const float t = static_cast<float>(p.y0 / height * 2.0 - 1.0);
+      const float b = static_cast<float>(p.y1 / height * 2.0 - 1.0);
+      const float v0 = y_invert ? 1.0f - item.v0 : item.v0;
+      const float v1 = y_invert ? 1.0f - item.v1 : item.v1;
+      const float verts[16] = {
+          l, t, item.u0, v0, r, t, item.u1, v0,
+          l, b, item.u0, v1, r, b, item.u1, v1,
+      };
+      glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
+      glBindTexture(GL_TEXTURE_2D, tex);
+      glUniform1f(u_swizzle_, swizzle);
+      glUniform1f(u_opaque_, opaque);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+  }
+  glDisable(GL_SCISSOR_TEST);
   glDisableVertexAttribArray(static_cast<GLuint>(a_pos_));
   glDisableVertexAttribArray(static_cast<GLuint>(a_uv_));
   glBindTexture(GL_TEXTURE_2D, 0);
 }
 
-void Renderer::Capture(const std::string& path) {
-  std::vector<uint8_t> rgba(static_cast<size_t>(out_w_) * out_h_ * 4);
+void Renderer::Capture(const std::string& path, const Output& out) {
+  const int width = out.w, height = out.h;
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, out.tex, 0);
+  std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
   glPixelStorei(GL_PACK_ALIGNMENT, 4);
-  glReadPixels(0, 0, out_w_, out_h_, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+  glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
   cairo_surface_t* surface =
-      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, out_w_, out_h_);
+      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
   uint8_t* dst = cairo_image_surface_get_data(surface);
   const int stride = cairo_image_surface_get_stride(surface);
-  for (int y = 0; y < out_h_; y++) {
-    const uint8_t* src = &rgba[static_cast<size_t>(y) * out_w_ * 4];
+  for (int y = 0; y < height; y++) {
+    const uint8_t* src = &rgba[static_cast<size_t>(y) * width * 4];
     auto* row = reinterpret_cast<uint32_t*>(dst + static_cast<size_t>(y) * stride);
-    for (int x = 0; x < out_w_; x++) {
+    for (int x = 0; x < width; x++) {
       const uint8_t* p = src + x * 4;
       row[x] = (static_cast<uint32_t>(p[3]) << 24) | (static_cast<uint32_t>(p[0]) << 16) |
                (static_cast<uint32_t>(p[1]) << 8) | p[2];
@@ -420,101 +614,245 @@ void Renderer::Capture(const std::string& path) {
   cairo_status_t status = cairo_surface_write_to_png(surface, path.c_str());
   cairo_surface_destroy(surface);
   if (status != CAIRO_STATUS_SUCCESS) {
-    WNV_WARN("capture to %s failed: %s", path.c_str(), cairo_status_to_string(status));
+    g_warning("[wayland_native_view] capture to %s failed: %s", path.c_str(),
+              cairo_status_to_string(status));
   } else {
-    WNV_LOG("captured %dx%d frame to %s", out_w_, out_h_, path.c_str());
+    g_message("[wayland_native_view] captured %dx%d frame to %s", width, height, path.c_str());
   }
+}
+
+bool Renderer::RenderPending() {
+  if (!EnsureProgram()) return false;
+  DrainGraveyard();
+
+  // Neither shown nor ready, so Populate cannot touch it; prefer the least stale output.
+  int target = -1;
+  {
+    std::lock_guard<std::mutex> lock(frame_mu_);
+    for (int i = 0; i < kOutputCount; ++i) {
+      if (i == shown_ || i == ready_) continue;
+      if (target < 0 || outputs_[i].seq > outputs_[target].seq) target = i;
+    }
+  }
+  std::shared_ptr<const Snapshot> snap;
+  std::string capture;
+  DamageRegion damage;
+  bool draw;
+  {
+    std::lock_guard<std::mutex> lock(bridge_->mu);
+    snap = bridge_->snapshot;
+    capture.swap(bridge_->capture_path);
+    draw = !drawn_any_ || (snap ? snap->seq : 0) != drawn_seq_;
+    if (draw) {
+      damage = bridge_->pending_damage[target];
+      bridge_->pending_damage[target].Clear();
+    }
+  }
+  if (!draw) {
+    if (!capture.empty() && latest_ >= 0) Capture(capture, outputs_[latest_]);
+    return true;
+  }
+
+  const EglProcs& egl = GetEglProcs();
+  Output& out = outputs_[target];
+  EGLSyncKHR released;
+  {
+    std::lock_guard<std::mutex> lock(frame_mu_);
+    released = out.released;
+    out.released = EGL_NO_SYNC_KHR;
+  }
+  if (released != EGL_NO_SYNC_KHR) {
+    egl.wait_sync(display_, released, 0);
+    egl.destroy_sync(display_, released);
+  }
+  const uint64_t seq = snap ? snap->seq : 0;
+  if (!EnsureOutput(out, snap ? std::max(1, snap->out_w) : 1,
+                    snap ? std::max(1, snap->out_h) : 1)) {
+    return false;
+  }
+  if (snap) {
+    Render(*snap, damage, out);
+  } else {
+    Render(Snapshot(), damage, out);
+  }
+  out.seq = seq;
+  drawn_any_ = true;
+  drawn_seq_ = seq;
+  latest_ = target;
+  if (!capture.empty()) Capture(capture, out);
+
+  // Flutter waits on this fence before sampling; without fences, finish here instead.
+  EGLSyncKHR rendered = EGL_NO_SYNC_KHR;
+  if (egl.create_sync != nullptr && egl.wait_sync != nullptr && egl.destroy_sync != nullptr) {
+    rendered = egl.create_sync(display_, EGL_SYNC_FENCE_KHR, nullptr);
+  }
+  glFlush();
+  if (rendered == EGL_NO_SYNC_KHR) glFinish();
+  EGLSyncKHR superseded = EGL_NO_SYNC_KHR;
+  bool notify;
+  {
+    std::lock_guard<std::mutex> lock(frame_mu_);
+    // A ready frame Flutter never took becomes free again.
+    if (ready_ >= 0) {
+      superseded = outputs_[ready_].rendered;
+      outputs_[ready_].rendered = EGL_NO_SYNC_KHR;
+    }
+    out.rendered = rendered;
+    ready_ = target;
+    notify = missed_;
+    missed_ = false;
+  }
+  frame_cv_.notify_all();
+  if (superseded != EGL_NO_SYNC_KHR) egl.destroy_sync(display_, superseded);
+  // Publication already asked Flutter for a frame; ask again only if it came too early.
+  if (notify) bridge_->NotifyRendered();
+  return true;
+}
+
+void Renderer::ImportOutput(Import& import, EGLImageKHR image, uint64_t image_gen) {
+  // Flutter's renderer caches its GL state: leave the texture binding as it was.
+  GLint bound = 0;
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+  if (import.tex != 0) glDeleteTextures(1, &import.tex);
+  glGenTextures(1, &import.tex);
+  glBindTexture(GL_TEXTURE_2D, import.tex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, static_cast<GLeglImageOES>(image));
+  glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(bound));
+  import.image_gen = image_gen;
+}
+
+void Renderer::ReleaseImports() {
+  std::vector<GLuint> names;
+  for (Import& import : imports_) {
+    if (import.tex != 0) names.push_back(import.tex);
+    import = Import();
+  }
+  if (names.empty()) return;
+  if (eglGetCurrentContext() == flutter_) {
+    glDeleteTextures(static_cast<GLsizei>(names.size()), names.data());
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_orphans_mu);
+  for (GLuint name : names) g_orphans.emplace_back(flutter_, name);
 }
 
 gboolean Renderer::Populate(uint32_t* target, uint32_t* name, uint32_t* width,
                             uint32_t* height, GError** error) {
-  std::shared_ptr<const Snapshot> snap;
-  std::string capture_path;
-  {
-    std::lock_guard<std::mutex> lock(bridge_->mu);
-    snap = bridge_->snapshot;
-    capture_path.swap(bridge_->capture_path);
-  }
-
-  const EGLDisplay prev_display = eglGetCurrentDisplay();
-  const EGLContext prev_context = eglGetCurrentContext();
-  const EGLSurface prev_draw = eglGetCurrentSurface(EGL_DRAW);
-  const EGLSurface prev_read = eglGetCurrentSurface(EGL_READ);
-  if (prev_context == EGL_NO_CONTEXT || failed_) {
-    if (!failed_) {
-      WNV_WARN("Flutter's renderer has no current EGL context; "
+  const EGLDisplay display = eglGetCurrentDisplay();
+  const EGLContext current = eglGetCurrentContext();
+  if (current == EGL_NO_CONTEXT) {
+    if (!warned_) {
+      g_warning("[wayland_native_view] Flutter's renderer has no current EGL context; "
                "wayland_native_view needs the OpenGL (EGL) renderer");
-      failed_ = true;
+      warned_ = true;
     }
     g_set_error(error, g_quark_from_static_string("wayland_native_view"), 1,
                 "no EGL context");
     return FALSE;
   }
-  if (!EnsureContext(prev_display, prev_context)) {
-    failed_ = true;
-    g_set_error(error, g_quark_from_static_string("wayland_native_view"), 2,
-                "could not create a shared EGL context");
+  const bool existed = context_ != EGL_NO_CONTEXT;
+  if (!failed_ && !EnsureContext(display, current)) {
+    if (existed && !warned_) {
+      g_warning("[wayland_native_view] Flutter's EGL display changed; "
+                "recreate the compositor and texture");
+    }
+    warned_ = true;
+    if (!existed) Fail();
+    g_set_error_literal(error, g_quark_from_static_string("wayland_native_view"), 2,
+                        existed ? "EGL display changed; recreate the compositor and texture"
+                                : "could not create the render EGL context");
     return FALSE;
   }
-  if (!eglMakeCurrent(display_, pbuffer_, pbuffer_, context_)) {
-    g_set_error(error, g_quark_from_static_string("wayland_native_view"), 3,
-                "eglMakeCurrent failed: 0x%x", eglGetError());
-    return FALSE;
-  }
-
-  bool ok = EnsureProgram();
-  if (ok) {
-    DrainGraveyard();
-    const int w = snap ? std::max(1, snap->out_w) : 1;
-    const int h = snap ? std::max(1, snap->out_h) : 1;
-    ok = EnsureOutput(w, h);
-    if (ok) {
-      const uint64_t seq = snap ? snap->seq : 0;
-      if (snap && (seq != rendered_seq_ || !capture_path.empty())) {
-        Render(*snap);
-        if (!capture_path.empty()) Capture(capture_path);
-      } else if (!snap && rendered_seq_ == 0) {
-        Snapshot empty;
-        Render(empty);
-      }
-      rendered_seq_ = seq;
+  if (current != flutter_) {
+    // Names imported into Flutter's previous context are not visible in this one.
+    ReleaseImports();
+    flutter_ = current;
+    if (!epoxy_has_gl_extension("GL_OES_EGL_image")) {
+      g_warning("[wayland_native_view] Flutter's GL context lacks GL_OES_EGL_image");
+      Fail();
     }
   }
+  DeleteOrphans(current);
 
-  // GPU-side ordering between our context and Flutter's.
   const EglProcs& egl = GetEglProcs();
-  EGLSyncKHR sync = EGL_NO_SYNC_KHR;
-  if (egl.create_sync != nullptr && egl.wait_sync != nullptr && egl.destroy_sync != nullptr) {
-    sync = egl.create_sync(display_, EGL_SYNC_FENCE_KHR, nullptr);
+  const bool fences =
+      egl.create_sync != nullptr && egl.wait_sync != nullptr && egl.destroy_sync != nullptr;
+  EGLSyncKHR rendered = EGL_NO_SYNC_KHR;
+  bool released = false;
+  int index = -1;
+  EGLImageKHR image = EGL_NO_IMAGE_KHR;
+  uint64_t image_gen = 0;
+  int w = 0, h = 0;
+  uint64_t seq = 0;
+  if (!fences && shown_ >= 0) {
+    // Without fences, Flutter must finish sampling the shown output before it is redrawn.
+    bool swap;
+    {
+      std::lock_guard<std::mutex> lock(frame_mu_);
+      swap = ready_ >= 0;
+    }
+    if (swap) glFinish();
   }
-  glFlush();
-  if (sync == EGL_NO_SYNC_KHR) glFinish();
-  eglMakeCurrent(prev_display, prev_draw, prev_read, prev_context);
-  if (sync != EGL_NO_SYNC_KHR) {
-    egl.wait_sync(display_, sync, 0);
-    egl.destroy_sync(display_, sync);
+  {
+    std::unique_lock<std::mutex> lock(frame_mu_);
+    if (shown_ < 0 && threaded_) {
+      // Only the very first frame waits, while the render thread starts up.
+      frame_cv_.wait_for(lock, std::chrono::seconds(1),
+                         [&] { return ready_ >= 0 || failed_.load(); });
+    }
+    if (failed_) {
+      g_set_error(error, g_quark_from_static_string("wayland_native_view"), 4,
+                  "GL setup failed");
+      return FALSE;
+    }
+    if (ready_ >= 0) {
+      // Flutter's commands so far may still sample the output it showed until now.
+      if (shown_ >= 0 && fences) {
+        outputs_[shown_].released = egl.create_sync(display_, EGL_SYNC_FENCE_KHR, nullptr);
+        released = outputs_[shown_].released != EGL_NO_SYNC_KHR;
+      }
+      shown_ = ready_;
+      ready_ = -1;
+      rendered = outputs_[shown_].rendered;
+      outputs_[shown_].rendered = EGL_NO_SYNC_KHR;
+    }
+    if (shown_ >= 0) {
+      index = shown_;
+      image = outputs_[shown_].image;
+      image_gen = outputs_[shown_].image_gen;
+      w = outputs_[shown_].w;
+      h = outputs_[shown_].h;
+      seq = outputs_[shown_].seq;
+    }
+    // Still drawing what Flutter came for: have it come back when that frame is finished.
+    if (seq < bridge_->snapshot_seq.load()) missed_ = true;
   }
-
-  if (!ok) {
-    failed_ = true;
-    g_set_error(error, g_quark_from_static_string("wayland_native_view"), 4,
-                "GL setup failed");
+  // Another context waits on the release fence, so it must reach the GPU.
+  if (released) glFlush();
+  if (rendered != EGL_NO_SYNC_KHR) {
+    egl.wait_sync(display_, rendered, 0);
+    egl.destroy_sync(display_, rendered);
+  }
+  if (index < 0) {
+    g_set_error(error, g_quark_from_static_string("wayland_native_view"), 5,
+                "no frame rendered yet");
     return FALSE;
   }
-
-  if (snap) bridge_->NotifyPresented(snap->seq);
+  Import& import = imports_[index];
+  if (import.image_gen != image_gen) ImportOutput(import, image, image_gen);
+  if (seq != 0) bridge_->NotifyPresented(seq);
   *target = GL_TEXTURE_2D;
-  *name = out_tex_[current_];
-  *width = static_cast<uint32_t>(out_w_);
-  *height = static_cast<uint32_t>(out_h_);
+  *name = import.tex;
+  *width = static_cast<uint32_t>(w);
+  *height = static_cast<uint32_t>(h);
   return TRUE;
 }
 
 }  // namespace wnv
-
-// ===========================================================================
-// WnvTexture GObject
-// ===========================================================================
 
 struct _WnvTexture {
   FlTextureGL parent_instance;

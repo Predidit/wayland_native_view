@@ -16,24 +16,22 @@ input events. Passthrough can be switched off at runtime.
 
 ![WebKitGTK embedded in a Flutter Linux app, with a Flutter overlay on top](https://raw.githubusercontent.com/Predidit/wayland_native_view/main/doc/screenshot.png)
 
+```text
+Wayland clients      <--- socket ---->  GTK main thread:
+Flutter widget input ---- dart:ffi --->  protocol state, input, SHM copies
+                                                |
+                                                | immutable snapshots
+                                                v
+                                         wnv-render thread, own EGL context:
+                                         SHM upload, DMA-BUF import, composition
+                                                |
+                                                | EGLImages + GPU fences
+                                                v
+                                         Flutter raster thread -> Texture widget
 ```
- Flutter app process
- ┌──────────────────────────────────────────────────────────────────────┐
- │  Dart: WaylandNativeView ── Texture(textureId)                         │
- │          │ pointer/keys          ▲ frames                              │
- │  ────────┼───────────────────────┼──────────────────────────────────── │
- │  C++:    ▼                       │                                     │
- │   nested compositor (libwayland-server, GLib main loop)                │
- │     wl_compositor/subcompositor, xdg_shell, wl_seat, wl_shm,           │
- │     zwp_linux_dmabuf_v1, wp_viewporter, wl_data_device,                │
- │     xdg-decoration (SSD)                                               │
- │          │ snapshot of surfaces  ──▶ FlTextureGL (raster thread,       │
- │          │                          shared EGL context, FBO composite) │
- └──────────┼─────────────────────────────────────────────────────────────┘
-            │ $XDG_RUNTIME_DIR/wnv-<pid>-<n>
-            ▼
-   embedded client  (WAYLAND_DISPLAY=wnv-<pid>-<n>)
-```
+
+Clients use `WAYLAND_DISPLAY=wnv-<pid>-<n>` to connect to the socket inside
+`XDG_RUNTIME_DIR`; `controller.clientEnvironment()` supplies this environment.
 
 ### Why a nested compositor?
 
@@ -50,15 +48,20 @@ other widget.
 ## Features
 
 * **Rendering**
-  * `wl_shm` buffers in ARGB/XRGB/ABGR/XBGR, copied on commit with damage
-    tracking.
-  * `zwp_linux_dmabuf_v1` v4 with feedback, imported zero-copy as EGLImages.
-    Multi-plane and modifier formats work, for example Intel CCS.
-  * Subsurfaces, xdg popups (menus, `<select>` dropdowns) and dialogs.
-  * HiDPI: the output scale follows the Flutter view's device pixel ratio
-    (`wl_output.scale`, `preferred_buffer_scale`).
-  * Frame callbacks are paced by Flutter's raster thread, so clients render
-    only when Flutter presents.
+  * `wl_shm` buffers in ARGB/XRGB/ABGR/XBGR. Only damaged rectangles are
+    copied and uploaded, and buffers are released as soon as they are copied.
+  * `zwp_linux_dmabuf_v1` v4 with feedback, imported as EGLImages without a
+    CPU copy.
+  * Composition runs on its own thread and EGL context, which shares nothing
+    with Flutter's, so uploads and drawing never lengthen Flutter's raster
+    frames. Flutter always shows the newest finished frame.
+  * Redraws are limited to damage; opaque surfaces skip what they cover.
+  * Subsurfaces, xdg popups (menus, `<select>` dropdowns), dialogs and
+    `wp_viewporter` crop and scale.
+  * HiDPI: the output follows Flutter's device pixel ratio, and clients get an
+    integer buffer scale (`wl_output.scale`, `preferred_buffer_scale`).
+  * Frame callbacks follow Flutter's presentation, with a slow fallback while
+    the view is not shown.
 * **Window management**
   * Window policy, as in kiosk compositors such as cage:
     * Every toplevel without a parent is an application window. It is told it
@@ -80,6 +83,8 @@ other widget.
   * Scroll: wheel with `axis_discrete`, and trackpad pan as finger-source
     scrolling.
   * Touch.
+  * Widget input reaches the compositor through synchronous `dart:ffi`
+    calls, not a message channel.
   * Keyboard: xkb keymap, modifiers, layout configurable. The client handles
     key repeat.
   * Client cursors (`wl_pointer.set_cursor`) are applied to the Flutter window,
@@ -124,6 +129,8 @@ The protocol XMLs (`xdg-shell`, `linux-dmabuf-v1`, `viewporter`,
 * Flutter must use its OpenGL renderer, which is the default on Linux.
   `FLUTTER_LINUX_RENDERER=software` is not supported, because frames are
   handed over as GL textures.
+* EGL must offer `EGL_KHR_gl_texture_2D_image`, and Flutter's GL context
+  `GL_OES_EGL_image`; Mesa drivers provide both.
 * The host session can be Wayland or X11. The nested compositor only needs
   `XDG_RUNTIME_DIR`. dmabuf import needs a GPU render node. Without one, or
   with `WNV_DISABLE_DMABUF=1`, only `wl_shm` is offered.
@@ -213,14 +220,25 @@ flutter run -d linux
 The test page in the example writes its state into `document.title`, so input
 delivery can be checked from Dart through `controller.toplevel`.
 
-```
-flutter test                                       # unit tests (package root)
-cd example && flutter test integration_test -d linux
+Run from the package root on Linux:
+
+```sh
+flutter analyze
+flutter test
+python3 test/native/run_tests.py
+(cd example && flutter test integration_test -d linux)
+(cd example && WNV_DISABLE_DMABUF=1 flutter test integration_test -d linux)
 ```
 
-The integration test covers clicks, the right button, typing, the wheel, the
-pointer position, disabled passthrough (nothing may leak), re-enabling, and
-resizing. It needs `python3-gi` and WebKit2GTK 4.1.
+`test/native/run_tests.py` builds the example in debug mode and links the
+plugin objects into native tests of compositor state, SHM uploads, rendering
+and the render thread. It needs `clang++` (or `CXX`), `pkg-config` and Mesa's
+surfaceless EGL; `LIBGL_ALWAYS_SOFTWARE=1` works without a GPU.
+
+The integration tests drive a WebKitGTK client: input delivery, passthrough,
+resizing, and the pixels Flutter shows. They need a Linux desktop,
+`python3-gi` and WebKit2GTK 4.1. Run them with and without
+`WNV_DISABLE_DMABUF=1`.
 
 For remote debugging, `WNV_DEBUG_HOOKS=1` makes the example respond to
 `SIGUSR1` (write `/tmp/wnv_view.png` and `/tmp/wnv_comp.png`) and `SIGUSR2`
@@ -235,39 +253,51 @@ changes.
   session; it works only between clients in the same nest.
 * One output per view. Clients cannot position their own windows. Popups are
   constrained to the view.
-* No `wp_viewporter`, `wp_fractional_scale`, `xdg_activation`,
-  `pointer-constraints` or `relative-pointer`. Games that lock the pointer
-  will not work.
+* No `wp_fractional_scale`, `xdg_activation`, `pointer-constraints` or
+  `relative-pointer`. Games that lock the pointer will not work.
+* Flutter's EGL display must not change while a view exists; a new context on
+  the same display is fine.
+* Flutter does not report when it releases a texture, so a disposed view's
+  frames stay allocated until the next frame of any other view.
 * No Xwayland: X11-only apps cannot be embedded.
 * Only Linux is supported.
 
-## How it works (for contributors)
+## Architecture (for contributors)
 
-* `linux/wnv_compositor.cc`: display, GLib `GSource` integration, surfaces,
-  regions, subsurfaces, outputs, scene snapshots, frame pacing, and cleanup of
-  stale sockets.
-* `linux/wnv_xdg_shell.cc`: xdg_wm_base, toplevels, popups, the positioner
-  and decorations.
-* `linux/wnv_seat.cc`: pointer, keyboard (xkbcommon), touch, cursors,
-  focus, popup grabs and the passthrough gate.
-* `linux/wnv_viewporter.cc`: wp_viewporter (surface crop and scale).
-* `linux/wnv_dmabuf.cc`: linux-dmabuf v4, the format table, and EGL queries.
-  EGL extension functions are resolved by hand because libepoxy checks them
-  against the current display.
-* `linux/wnv_renderer.cc`: an `FlTextureGL` that composites the latest
-  snapshot into ping-pong FBO textures. It runs on Flutter's raster thread in
-  a private shared EGL context and is fenced with `EGL_KHR_fence_sync`.
-* `linux/wayland_native_view_plugin.cc`: method channel, the input message
-  channel and the cursor bridge.
-* `lib/src/`: controller, widget, and the reverse of Flutter's
-  `kLinuxToPhysicalKey` (physical key to evdev code).
+* **GTK main thread:** all Wayland state (surfaces, window policy, input, the
+  scene used for hit-testing). A commit copies SHM damage into an immutable
+  upload batch and publishes an immutable snapshot of the scene.
+* **Render thread** (`wnv-render`): draws the newest snapshot with its own
+  EGL context on Flutter's display. It rotates three output textures (shown,
+  ready, drawing), so it never waits for Flutter, and keeps damage per output,
+  so skipped snapshots lose nothing.
+* **Flutter's raster thread:** takes the newest finished output. Outputs are
+  exported as EGLImages and imported into Flutter's context once; GPU fences
+  order the hand-offs in both directions without blocking a CPU thread.
+* Publishing a snapshot marks the texture frame available at once. Frame
+  callbacks and DMA-BUF releases follow presentation, back on the main thread.
+
+| File | Responsibility |
+| --- | --- |
+| `linux/wnv_compositor.h` | Compositor API used by the plugin. |
+| `linux/wnv_internal.h` | Main-thread protocol objects and state. |
+| `linux/wnv_render_bridge.h` | What crosses to the render thread: snapshots, upload batches, damage. |
+| `linux/wnv_compositor.cc` | Display and GLib integration, surfaces, SHM copies, publication, frame pacing. |
+| `linux/wnv_xdg_shell.cc` | Toplevels, popups, positioners, decorations. |
+| `linux/wnv_seat.cc` | Pointer, keyboard, touch, cursors, focus. |
+| `linux/wnv_viewporter.cc` | `wp_viewporter`. |
+| `linux/wnv_data_device.cc` | Clipboard inside the nested session. |
+| `linux/wnv_dmabuf.h` / `.cc` | linux-dmabuf protocol and EGL import. |
+| `linux/wnv_renderer.h` / `.cc` | `FlTextureGL`, render thread and output hand-off. |
+| `linux/wayland_native_view_plugin.cc` | Method channel, `dart:ffi` input, view lifecycle, GDK cursors. |
+| `lib/src/` | Controller, widget, physical key to evdev mapping. |
 
 ## Contributing
 
 Issues and pull requests are welcome at
 [github.com/Predidit/wayland_native_view](https://github.com/Predidit/wayland_native_view).
-Please run `dart format .`, `flutter analyze`, `flutter test` and the
-integration test (on a Linux desktop) before sending a change.
+Please run `dart format .` and the checks in
+[Example and tests](#example-and-tests) before sending a change.
 
 ## License
 

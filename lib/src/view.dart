@@ -6,22 +6,10 @@ import 'package:flutter/widgets.dart';
 import 'controller.dart';
 import 'keymap.dart';
 
-/// Decides whether a key event is forwarded to the embedded client. Return
-/// `false` to let Flutter handle it instead (e.g. app-level shortcuts).
+/// Return `false` to let Flutter handle the key instead of forwarding it.
 typedef WaylandKeyFilter = bool Function(KeyEvent event);
 
-/// Displays the client windows of a [WaylandNativeViewController] and
-/// forwards Flutter input to them.
-///
-/// The view behaves like any other Flutter widget: it can be transformed,
-/// clipped, overlapped by other widgets, and Flutter widgets painted above it
-/// receive input first.
-///
-/// Input passthrough is on when [inputPassthrough] (widget level) **and**
-/// [WaylandNativeViewController.inputPassthrough] (controller level) are true.
-/// [pointerPassthrough] and [keyboardPassthrough] refine it further. While
-/// pointer passthrough is off the view ignores pointer events entirely, so
-/// they reach the widgets underneath it.
+/// Displays a controller's client windows as a Flutter texture.
 class WaylandNativeView extends StatefulWidget {
   const WaylandNativeView({
     super.key,
@@ -38,10 +26,10 @@ class WaylandNativeView extends StatefulWidget {
 
   final WaylandNativeViewController controller;
 
-  /// Master switch of input passthrough for this widget.
+  /// Input requires both this switch and [WaylandNativeViewController.inputPassthrough].
   final bool inputPassthrough;
 
-  /// Forward mouse, scroll, trackpad and touch events.
+  /// Forwards mouse, scroll, trackpad and touch input; when disabled, widgets beneath receive it.
   final bool pointerPassthrough;
 
   /// Forward key events while the view has focus.
@@ -50,10 +38,8 @@ class WaylandNativeView extends StatefulWidget {
   final FocusNode? focusNode;
   final bool autofocus;
 
-  /// Whether a pointer down on the view requests keyboard focus.
   final bool requestFocusOnPointerDown;
 
-  /// Optional per-key filter, see [WaylandKeyFilter].
   final WaylandKeyFilter? keyFilter;
 
   /// Filtering used when the texture is scaled.
@@ -107,10 +93,6 @@ class _WaylandNativeViewState extends State<WaylandNativeView> {
     super.dispose();
   }
 
-  // ---------------------------------------------------------------------------
-  // Geometry
-  // ---------------------------------------------------------------------------
-
   void _scheduleResize(Size size, double ratio) {
     _pendingSize = size;
     _pendingRatio = ratio;
@@ -124,10 +106,6 @@ class _WaylandNativeViewState extends State<WaylandNativeView> {
       if (size != null && ratio != null) _controller.resize(size, ratio);
     });
   }
-
-  // ---------------------------------------------------------------------------
-  // Pointer
-  // ---------------------------------------------------------------------------
 
   static int _time(PointerEvent e) => e.timeStamp.inMilliseconds & 0xffffffff;
 
@@ -212,10 +190,6 @@ class _WaylandNativeViewState extends State<WaylandNativeView> {
     );
   }
 
-  // ---------------------------------------------------------------------------
-  // Keyboard
-  // ---------------------------------------------------------------------------
-
   void _sendFocus(bool focused) {
     final keys = <int>[];
     if (focused) {
@@ -249,10 +223,6 @@ class _WaylandNativeViewState extends State<WaylandNativeView> {
     return KeyEventResult.handled;
   }
 
-  // ---------------------------------------------------------------------------
-  // Build
-  // ---------------------------------------------------------------------------
-
   @override
   Widget build(BuildContext context) {
     final double ratio = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
@@ -275,8 +245,7 @@ class _WaylandNativeViewState extends State<WaylandNativeView> {
 
         if (_pointerEnabled) {
           child = MouseRegion(
-            // The embedded client drives the cursor (wl_pointer.set_cursor);
-            // Flutter must not touch it while the pointer is over the view.
+            // Leave cursor control to the client's wl_pointer.set_cursor.
             cursor: MouseCursor.uncontrolled,
             onExit: _onPointerExit,
             child: Listener(

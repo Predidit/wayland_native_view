@@ -1,8 +1,6 @@
 import 'package:flutter/services.dart';
 
-/// Linux keeps XKB keycodes (= evdev code + 8) as the "scan code" of key
-/// events; Flutter publishes that mapping as [kLinuxToPhysicalKey]. Reversing
-/// it gives the evdev code Wayland's wl_keyboard expects.
+// Flutter maps XKB keycodes; subtract 8 for Wayland's evdev codes.
 final Map<PhysicalKeyboardKey, int> _physicalToEvdev = () {
   final map = <PhysicalKeyboardKey, int>{};
   kLinuxToPhysicalKey.forEach((int xkbKeycode, PhysicalKeyboardKey key) {

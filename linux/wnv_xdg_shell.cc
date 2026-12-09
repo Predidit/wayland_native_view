@@ -1,6 +1,3 @@
-// xdg-shell (xdg_wm_base, xdg_positioner, xdg_surface, xdg_toplevel,
-// xdg_popup) and the two server-side decoration protocols.
-
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -14,10 +11,6 @@ namespace {
 XdgSurface* XdgFromResource(wl_resource* r) {
   return static_cast<XdgSurface*>(wl_resource_get_user_data(r));
 }
-
-// ---------------------------------------------------------------------------
-// Positioner math
-// ---------------------------------------------------------------------------
 
 bool HasLeft(uint32_t e) {
   return e == XDG_POSITIONER_GRAVITY_LEFT || e == XDG_POSITIONER_GRAVITY_TOP_LEFT ||
@@ -105,10 +98,6 @@ bool FitsY(const Box& b, const Box& bounds) {
   return b.y >= bounds.y && b.y + b.height <= bounds.y + bounds.height;
 }
 
-// ---------------------------------------------------------------------------
-// xdg_positioner
-// ---------------------------------------------------------------------------
-
 Positioner* PositionerFromResource(wl_resource* r) {
   return static_cast<Positioner*>(wl_resource_get_user_data(r));
 }
@@ -157,9 +146,7 @@ void PositionerSetOffset(wl_client*, wl_resource* r, int32_t x, int32_t y) {
   p->offset_y = y;
 }
 
-void PositionerSetReactive(wl_client*, wl_resource* r) {
-  PositionerFromResource(r)->reactive = true;
-}
+void PositionerSetReactive(wl_client*, wl_resource*) {}
 
 void PositionerSetParentSize(wl_client*, wl_resource*, int32_t, int32_t) {}
 void PositionerSetParentConfigure(wl_client*, wl_resource*, uint32_t) {}
@@ -181,17 +168,12 @@ void PositionerResourceDestroyed(wl_resource* r) {
   delete PositionerFromResource(r);
 }
 
-// ---------------------------------------------------------------------------
-// xdg_toplevel
-// ---------------------------------------------------------------------------
-
 void ToplevelDestroy(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 
 void ToplevelSetParent(wl_client*, wl_resource* r, wl_resource* parent_res) {
   XdgSurface* xs = XdgFromResource(r);
   if (xs == nullptr) return;
   XdgSurface* parent = parent_res ? XdgFromResource(parent_res) : nullptr;
-  // Guard against cycles.
   for (XdgSurface* p = parent; p != nullptr; p = p->parent) {
     if (p == xs) {
       wl_resource_post_error(r, XDG_TOPLEVEL_ERROR_INVALID_PARENT,
@@ -200,6 +182,7 @@ void ToplevelSetParent(wl_client*, wl_resource* r, wl_resource* parent_res) {
     }
   }
   xs->parent = parent;
+  xs->comp->scene_dirty = true;
   // Becoming (or ceasing to be) a dialog changes size, placement and stacking.
   CompositorImpl* comp = xs->comp;
   comp->SendToplevelConfigure(xs, false);
@@ -229,8 +212,7 @@ void ToplevelResize(wl_client*, wl_resource*, wl_resource*, uint32_t, uint32_t) 
 void ToplevelSetMaxSize(wl_client*, wl_resource*, int32_t, int32_t) {}
 void ToplevelSetMinSize(wl_client*, wl_resource*, int32_t, int32_t) {}
 
-// The embedding decides the window state; re-assert it whenever the client
-// asks for something else.
+// The embedding, not the client, controls window state.
 void ToplevelReassert(wl_resource* r) {
   XdgSurface* xs = XdgFromResource(r);
   if (xs != nullptr && xs->initial_commit) xs->comp->SendToplevelConfigure(xs, true);
@@ -256,10 +238,6 @@ void ToplevelResourceDestroyed(wl_resource* r) {
   if (xs == nullptr) return;
   xs->comp->DestroyXdgRole(xs);
 }
-
-// ---------------------------------------------------------------------------
-// xdg_popup
-// ---------------------------------------------------------------------------
 
 void PopupDestroy(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 
@@ -290,10 +268,6 @@ void PopupResourceDestroyed(wl_resource* r) {
   if (xs == nullptr) return;
   xs->comp->DestroyXdgRole(xs);
 }
-
-// ---------------------------------------------------------------------------
-// xdg_surface
-// ---------------------------------------------------------------------------
 
 void XdgSurfaceDestroy(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 
@@ -359,11 +333,7 @@ void XdgSurfaceSetWindowGeometry(wl_client*, wl_resource* r, int32_t x,
   xs->pending_geometry = Box{x, y, w, h};
 }
 
-void XdgSurfaceAckConfigure(wl_client*, wl_resource* r, uint32_t serial) {
-  XdgSurface* xs = XdgFromResource(r);
-  if (xs == nullptr) return;
-  xs->configured = true;
-}
+void XdgSurfaceAckConfigure(wl_client*, wl_resource*, uint32_t) {}
 
 const struct xdg_surface_interface kXdgSurfaceImpl = {
     XdgSurfaceDestroy,           XdgSurfaceGetToplevel,  XdgSurfaceGetPopup,
@@ -391,10 +361,6 @@ void XdgSurfaceResourceDestroyed(wl_resource* r) {
   if (comp->active_toplevel == xs) comp->active_toplevel = nullptr;
   delete xs;
 }
-
-// ---------------------------------------------------------------------------
-// xdg_wm_base
-// ---------------------------------------------------------------------------
 
 void WmBaseDestroy(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 
@@ -458,10 +424,7 @@ void WmBaseBind(wl_client* client, void* data, uint32_t version, uint32_t id) {
   wl_resource_set_implementation(r, &kWmBaseImpl, data, nullptr);
 }
 
-// ---------------------------------------------------------------------------
-// zxdg_decoration_manager_v1: always server side (= no decorations at all,
-// the embedding provides the frame).
-// ---------------------------------------------------------------------------
+// The embedding provides the frame, so always request server-side decorations.
 
 void DecorationDestroy(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 
@@ -498,10 +461,7 @@ void DecorationManagerGetToplevelDecoration(wl_client* client, wl_resource* r,
     return;
   }
   wl_resource_set_implementation(res, &kDecorationImpl, xs, DecorationResourceDestroyed);
-  if (xs != nullptr) {
-    xs->decoration = res;
-    xs->decoration_server_side = true;
-  }
+  if (xs != nullptr) xs->decoration = res;
   zxdg_toplevel_decoration_v1_send_configure(
       res, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
 }
@@ -522,9 +482,7 @@ void DecorationManagerBind(wl_client* client, void* data, uint32_t version,
   wl_resource_set_implementation(r, &kDecorationManagerImpl, data, nullptr);
 }
 
-// ---------------------------------------------------------------------------
-// org_kde_kwin_server_decoration_manager (what GTK 3 understands).
-// ---------------------------------------------------------------------------
+// GTK3 needs the KDE server-decoration protocol.
 
 constexpr uint32_t kKdeModeServer = 2;
 
@@ -582,13 +540,6 @@ bool CompositorImpl::InitDecorations() {
   return xdg_decoration_global != nullptr && kde_decoration_global != nullptr;
 }
 
-// ===========================================================================
-// CompositorImpl: shell logic
-// ===========================================================================
-
-// Window policy (as in kiosk compositors such as cage): every toplevel without
-// a parent is an application window and fills the view; toplevels with a
-// parent are dialogs, shown at their own size above their parent.
 void CompositorImpl::RaiseToplevel(XdgSurface* t) {
   auto descends_from_t = [t](const XdgSurface* x) {
     for (const XdgSurface* p = x->parent; p != nullptr; p = p->parent) {
@@ -596,7 +547,7 @@ void CompositorImpl::RaiseToplevel(XdgSurface* t) {
     }
     return false;
   };
-  // New order: everything else, then t, then t's dialogs (relative order kept).
+  // Keep dialogs above their parent without changing their relative order.
   std::vector<XdgSurface*> order, dialogs;
   for (XdgSurface* x : toplevels) {
     if (x == t) continue;
@@ -686,8 +637,7 @@ void CompositorImpl::SendToplevelConfigure(XdgSurface* xs, bool force) {
   }
   xdg_toplevel_send_configure(xs->role_resource, w, h, &array);
   wl_array_release(&array);
-  xs->configure_serial = wl_display_next_serial(display);
-  xdg_surface_send_configure(xs->resource, xs->configure_serial);
+  xdg_surface_send_configure(xs->resource, wl_display_next_serial(display));
 }
 
 void CompositorImpl::ComputePopupBox(XdgSurface* xs) {
@@ -744,17 +694,20 @@ void CompositorImpl::SendPopupConfigure(XdgSurface* xs) {
   ComputePopupBox(xs);
   xdg_popup_send_configure(xs->role_resource, xs->popup_box.x, xs->popup_box.y,
                            xs->popup_box.width, xs->popup_box.height);
-  xs->configure_serial = wl_display_next_serial(display);
-  xdg_surface_send_configure(xs->resource, xs->configure_serial);
+  xdg_surface_send_configure(xs->resource, wl_display_next_serial(display));
   ScheduleRepaint();
 }
 
 void CompositorImpl::XdgSurfaceCommit(XdgSurface* xs) {
   if (xs->has_pending_geometry) {
-    Box old = xs->geometry;
+    Box old = xs->EffectiveGeometry();
     xs->geometry = xs->pending_geometry;
     xs->has_geometry = true;
     xs->has_pending_geometry = false;
+    if (old.x != xs->geometry.x || old.y != xs->geometry.y ||
+        old.width != xs->geometry.width || old.height != xs->geometry.height) {
+      ScheduleRepaint();
+    }
     if (xs->mapped && xs->role == XdgRole::kToplevel &&
         (old.width != xs->geometry.width || old.height != xs->geometry.height)) {
       EmitToplevelEvent(CompositorEvent::Type::kToplevelSize, xs);
@@ -786,7 +739,6 @@ void CompositorImpl::XdgSurfaceCommit(XdgSurface* xs) {
     UnmapXdgSurface(xs);
     // A null buffer resets the surface to its unconfigured state.
     xs->initial_commit = false;
-    xs->configured = false;
     xs->sent_width = xs->sent_height = -1;
     xs->sent_states.clear();
   }
@@ -794,9 +746,8 @@ void CompositorImpl::XdgSurfaceCommit(XdgSurface* xs) {
 
 void CompositorImpl::MapXdgSurface(XdgSurface* xs) {
   xs->mapped = true;
+  scene_dirty = true;
   if (xs->role == XdgRole::kToplevel) {
-    // A newly shown window comes to the front and gets focus, like on any
-    // desktop.
     active_toplevel = xs;
     RaiseToplevel(xs);
     EmitToplevelEvent(CompositorEvent::Type::kToplevelMapped, xs);
@@ -862,14 +813,12 @@ void CompositorImpl::DestroyXdgRole(XdgSurface* xs) {
   }
   xs->role = XdgRole::kNone;
   xs->initial_commit = false;
-  xs->configured = false;
   ScheduleRefocus();
   ScheduleRepaint();
 }
 
-void CompositorImpl::DismissPopups(XdgSurface*) {
-  // Close every grabbing popup (and the children of closed popups), topmost
-  // first, as xdg-shell requires.
+void CompositorImpl::DismissPopups() {
+  // xdg-shell requires grabbed popups and their children to close topmost first.
   bool changed = false;
   for (auto it = popups.rbegin(); it != popups.rend(); ++it) {
     XdgSurface* p = *it;

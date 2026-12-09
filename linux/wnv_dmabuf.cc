@@ -1,7 +1,3 @@
-// zwp_linux_dmabuf_v1 (version 4, with feedback). Lets GPU clients (Mesa EGL,
-// WebKit's GL compositing, GTK GL areas...) hand us dmabufs that are imported
-// as EGLImages on Flutter's raster thread without any copy.
-
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -31,12 +27,7 @@
 
 namespace wnv {
 
-// ===========================================================================
-// EGL helpers
-// ===========================================================================
-
-// libepoxy validates EGL *extension* entry points against the current
-// display. The GTK main thread has none, so these are resolved directly.
+// Bypass epoxy's current-display check: the GTK main thread has no EGL display.
 const EglProcs& GetEglProcs() {
   static const EglProcs procs = [] {
     EglProcs p;
@@ -60,8 +51,6 @@ const EglProcs& GetEglProcs() {
         eglGetProcAddress("eglDestroySyncKHR"));
     p.wait_sync = reinterpret_cast<EglProcs::WaitSync>(
         eglGetProcAddress("eglWaitSyncKHR"));
-    p.client_wait_sync = reinterpret_cast<EglProcs::ClientWaitSync>(
-        eglGetProcAddress("eglClientWaitSyncKHR"));
     return p;
   }();
   return procs;
@@ -115,6 +104,22 @@ EGLImageKHR CreateDmabufImage(EGLDisplay display, const DmabufAttribs& a) {
 }
 
 namespace {
+
+// The feedback protocol fixes this table entry layout.
+struct DmabufFormat {
+  uint32_t format;
+  uint32_t padding;
+  uint64_t modifier;
+};
+
+struct DmabufSupport {
+  bool available = false;
+  EGLDisplay display = EGL_NO_DISPLAY;
+  dev_t main_device = 0;
+  std::vector<DmabufFormat> formats;
+  int table_fd = -1;
+  size_t table_size = 0;
+};
 
 bool HasExtension(const char* list, const char* ext) {
   if (list == nullptr) return false;
@@ -238,7 +243,6 @@ DmabufSupport* QuerySupport() {
       }
       if (n > 0 && !any) continue;  // only external-only modifiers
     }
-    // Implicit modifier.
     support->formats.push_back({format, 0, kDrmFormatModInvalid});
     if (support->formats.size() >= 65535) break;
   }
@@ -255,9 +259,10 @@ DmabufSupport* QuerySupport() {
   return support;
 }
 
-// ===========================================================================
-// wl_buffer backed by a dmabuf
-// ===========================================================================
+const DmabufSupport& GetDmabufSupport() {
+  static DmabufSupport* support = QuerySupport();
+  return *support;
+}
 
 void BufferDestroy(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 
@@ -277,10 +282,6 @@ void DmabufBufferResourceDestroyed(wl_resource* r) {
   }
   delete db;
 }
-
-// ===========================================================================
-// zwp_linux_buffer_params_v1
-// ===========================================================================
 
 struct Params {
   CompositorImpl* comp = nullptr;
@@ -338,7 +339,6 @@ void ParamsAdd(wl_client*, wl_resource* r, int32_t fd, uint32_t plane_idx,
   p->attribs.n_planes = std::max<int>(p->attribs.n_planes, static_cast<int>(plane_idx) + 1);
 }
 
-// Returns an error message, or nullptr when the attributes look sane.
 const char* ValidateParams(Params* p, int32_t width, int32_t height) {
   if (p->attribs.n_planes == 0) return "no planes";
   for (int i = 0; i < p->attribs.n_planes; i++) {
@@ -425,10 +425,6 @@ const struct zwp_linux_buffer_params_v1_interface kParamsImpl = {
 
 void ParamsResourceDestroyed(wl_resource* r) { delete ParamsFromResource(r); }
 
-// ===========================================================================
-// zwp_linux_dmabuf_feedback_v1
-// ===========================================================================
-
 void FeedbackDestroy(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 
 const struct zwp_linux_dmabuf_feedback_v1_interface kFeedbackImpl = {FeedbackDestroy};
@@ -466,10 +462,6 @@ void CreateFeedback(wl_client* client, wl_resource* r, uint32_t id) {
   wl_resource_set_implementation(res, &kFeedbackImpl, nullptr, nullptr);
   SendFeedback(res);
 }
-
-// ===========================================================================
-// zwp_linux_dmabuf_v1
-// ===========================================================================
 
 void DmabufDestroy(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 
@@ -530,11 +522,6 @@ void DmabufBind(wl_client* client, void* data, uint32_t version, uint32_t id) {
 }
 
 }  // namespace
-
-const DmabufSupport& GetDmabufSupport() {
-  static DmabufSupport* support = QuerySupport();
-  return *support;
-}
 
 DmabufBuffer* DmabufBufferFromResource(wl_resource* r) {
   if (r == nullptr ||

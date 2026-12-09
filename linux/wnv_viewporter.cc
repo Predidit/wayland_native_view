@@ -1,7 +1,3 @@
-// wp_viewporter: per-surface crop (source rectangle) and scale (destination
-// size). Video players such as mpv require it, and toolkits use it for
-// fractional scaling.
-
 #include <algorithm>
 #include <cmath>
 
@@ -22,7 +18,6 @@ void UnsetDestination(SurfaceState* st) {
   st->destination_w = st->destination_h = -1;
 }
 
-// The viewport's surface, or nullptr after posting no_surface.
 Surface* ViewportSurface(wl_resource* r) {
   auto* vp = static_cast<Viewport*>(wl_resource_get_user_data(r));
   if (vp->surface == nullptr) {

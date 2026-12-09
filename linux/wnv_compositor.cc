@@ -1,7 +1,3 @@
-// Core of the nested compositor: display + GLib integration, wl_compositor,
-// wl_surface, wl_region, wl_subcompositor, wl_output, scene publishing and
-// frame pacing.
-
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -19,13 +15,7 @@
 
 namespace wnv {
 
-// ===========================================================================
-// Small helpers
-// ===========================================================================
-
-// Removes `wnv-<pid>-<n>` sockets left behind by processes that died without
-// destroying their display (e.g. killed by a signal). A socket is only removed
-// when its owner pid is gone and its lock file can be taken.
+// Remove dead owners' sockets only when their lock is absent or acquired.
 static void CleanStaleSockets(const char* runtime_dir) {
   DIR* dir = opendir(runtime_dir);
   if (dir == nullptr) return;
@@ -36,7 +26,7 @@ static void CleanStaleSockets(const char* runtime_dir) {
     long pid = strtol(name + 4, &end, 10);
     if (end == name + 4 || *end != '-' || pid <= 0) continue;
     const char* rest = end + 1;
-    if (*rest == '\0' || strchr(rest, '.') != nullptr) continue;  // skip .lock
+    if (*rest == '\0' || strchr(rest, '.') != nullptr) continue;
     if (pid == getpid()) continue;
     if (kill(static_cast<pid_t>(pid), 0) == 0 || errno != ESRCH) continue;
     std::string sock = std::string(runtime_dir) + "/" + name;
@@ -96,25 +86,46 @@ DmabufContent::~DmabufContent() {
   }
 }
 
+// Coalesces cross-thread notifications into one main-loop dispatch per flag.
+template <typename F>
+static void PostToOwner(const std::shared_ptr<RenderBridge>& bridge, std::atomic<bool>* pending,
+                        F handler) {
+  if (pending->exchange(true)) return;
+  struct Task {
+    std::shared_ptr<RenderBridge> bridge;
+    std::atomic<bool>* pending;
+    F handler;
+  };
+  // Always queue: g_main_context_invoke could run the handler on this thread if it acquires
+  // the context.
+  GSource* source = g_idle_source_new();
+  g_source_set_priority(source, G_PRIORITY_DEFAULT);
+  g_source_set_callback(
+      source,
+      [](gpointer data) -> gboolean {
+        auto* task = static_cast<Task*>(data);
+        task->pending->store(false);
+        if (task->bridge->owner != nullptr) task->handler(task->bridge->owner);
+        return G_SOURCE_REMOVE;
+      },
+      new Task{bridge, pending, std::move(handler)},
+      [](gpointer data) { delete static_cast<Task*>(data); });
+  g_source_attach(source, nullptr);
+  g_source_unref(source);
+}
+
 void RenderBridge::NotifyPresented(uint64_t seq) {
   uint64_t prev = presented_seq.load();
   while (seq > prev && !presented_seq.compare_exchange_weak(prev, seq)) {
   }
-  if (notify_pending.exchange(true)) return;
-  g_main_context_invoke_full(
-      nullptr, G_PRIORITY_DEFAULT,
-      [](gpointer data) -> gboolean {
-        auto* bridge = static_cast<std::shared_ptr<RenderBridge>*>(data);
-        (*bridge)->notify_pending.store(false);
-        if ((*bridge)->owner != nullptr) {
-          (*bridge)->owner->OnPresented((*bridge)->presented_seq.load());
-        }
-        return G_SOURCE_REMOVE;
-      },
-      new std::shared_ptr<RenderBridge>(shared_from_this()),
-      [](gpointer data) {
-        delete static_cast<std::shared_ptr<RenderBridge>*>(data);
-      });
+  PostToOwner(shared_from_this(), &presented_pending, [this](CompositorImpl* owner) {
+    owner->OnPresented(presented_seq.load());
+  });
+}
+
+void RenderBridge::NotifyRendered() {
+  PostToOwner(shared_from_this(), &rendered_pending,
+              [](CompositorImpl* owner) { owner->OnRendered(); });
 }
 
 Box XdgSurface::EffectiveGeometry() const {
@@ -127,10 +138,6 @@ Box XdgSurface::EffectiveGeometry() const {
   return b;
 }
 
-// ===========================================================================
-// SurfaceState
-// ===========================================================================
-
 static void OnStateBufferDestroyed(wl_listener* listener, void* data) {
   SurfaceState* state = ListenerOwner<SurfaceState>(listener);
   state->buffer = nullptr;
@@ -141,6 +148,7 @@ static void OnStateBufferDestroyed(wl_listener* listener, void* data) {
 SurfaceState::SurfaceState() {
   pixman_region32_init(&damage);
   pixman_region32_init(&buffer_damage);
+  pixman_region32_init(&opaque);
   pixman_region32_init(&input);
   wl_list_init(&frame_callbacks);
   buffer_destroy.owner = this;
@@ -152,8 +160,8 @@ SurfaceState::~SurfaceState() {
   wl_list_remove(&buffer_destroy.listener.link);
   pixman_region32_fini(&damage);
   pixman_region32_fini(&buffer_damage);
+  pixman_region32_fini(&opaque);
   pixman_region32_fini(&input);
-  // Frame callbacks still listed here belong to a dying surface.
   FrameCallback* fc;
   FrameCallback* tmp;
   wl_list_for_each_safe(fc, tmp, &frame_callbacks, link) {
@@ -175,6 +183,7 @@ void SurfaceState::Reset() {
   has_scale = false;
   pixman_region32_clear(&damage);
   pixman_region32_clear(&buffer_damage);
+  has_opaque = false;
   has_input = false;
   has_viewport_source = false;
   has_viewport_destination = false;
@@ -193,6 +202,10 @@ void SurfaceState::MergeFrom(SurfaceState* other) {
   }
   pixman_region32_union(&damage, &damage, &other->damage);
   pixman_region32_union(&buffer_damage, &buffer_damage, &other->buffer_damage);
+  if (other->has_opaque) {
+    has_opaque = true;
+    pixman_region32_copy(&opaque, &other->opaque);
+  }
   if (other->has_input) {
     has_input = true;
     input_infinite = other->input_infinite;
@@ -215,10 +228,6 @@ void SurfaceState::MergeFrom(SurfaceState* other) {
   other->Reset();
 }
 
-// ===========================================================================
-// GLib main loop integration
-// ===========================================================================
-
 struct WaylandSource {
   GSource base;
   CompositorImpl* comp;
@@ -227,6 +236,7 @@ struct WaylandSource {
 
 static gboolean SourcePrepare(GSource* base, gint* timeout) {
   auto* src = reinterpret_cast<WaylandSource*>(base);
+  // Flush before GLib blocks; callbacks can queue events without Wayland input.
   wl_display_flush_clients(src->comp->display);
   *timeout = -1;
   return FALSE;
@@ -247,10 +257,6 @@ static gboolean SourceDispatch(GSource* base, GSourceFunc, gpointer) {
 static GSourceFuncs kWaylandSourceFuncs = {
     SourcePrepare, SourceCheck, SourceDispatch, nullptr, nullptr, nullptr,
 };
-
-// ===========================================================================
-// wl_region
-// ===========================================================================
 
 static void RegionDestroy(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 
@@ -285,10 +291,6 @@ static void RegionResourceDestroyed(wl_resource* r) {
   delete region;
 }
 
-// ===========================================================================
-// wl_surface
-// ===========================================================================
-
 Surface* SurfaceFromResource(wl_resource* r) {
   return static_cast<Surface*>(wl_resource_get_user_data(r));
 }
@@ -309,7 +311,7 @@ static void SurfaceAttach(wl_client*, wl_resource* r, wl_resource* buffer,
   }
   s->pending.attached = true;
   s->pending.SetBuffer(buffer);
-  if (!has_offset_request) {  // newer clients send wl_surface.offset instead
+  if (!has_offset_request) {
     s->pending.dx = x;
     s->pending.dy = y;
   }
@@ -342,8 +344,16 @@ static void SurfaceFrame(wl_client* client, wl_resource* r, uint32_t id) {
   wl_resource_set_implementation(cb, nullptr, fc, FrameCallbackDestroyed);
 }
 
-static void SurfaceSetOpaqueRegion(wl_client*, wl_resource*, wl_resource*) {
-  // Opaque regions are only an optimisation hint; ignored.
+static void SurfaceSetOpaqueRegion(wl_client*, wl_resource* r,
+                                    wl_resource* region_resource) {
+  Surface* s = SurfaceFromResource(r);
+  s->pending.has_opaque = true;
+  if (region_resource == nullptr) {
+    pixman_region32_clear(&s->pending.opaque);
+  } else {
+    auto* region = static_cast<Region*>(wl_resource_get_user_data(region_resource));
+    pixman_region32_copy(&s->pending.opaque, &region->region);
+  }
 }
 
 static void SurfaceSetInputRegion(wl_client*, wl_resource* r,
@@ -371,7 +381,7 @@ static void SurfaceSetBufferTransform(wl_client*, wl_resource* r,
     wl_resource_post_error(r, WL_SURFACE_ERROR_INVALID_TRANSFORM,
                            "invalid transform %d", transform);
   }
-  // Only the normal transform is rendered; clients practically never rotate.
+  // Non-normal buffer transforms are not supported by the renderer.
 }
 
 static void SurfaceSetBufferScale(wl_client*, wl_resource* r, int32_t scale) {
@@ -419,10 +429,6 @@ static void SurfaceResourceDestroyed(wl_resource* r) {
   s->comp->DestroySurface(s);
 }
 
-// ===========================================================================
-// wl_compositor
-// ===========================================================================
-
 static void CompositorCreateSurface(wl_client* client, wl_resource* r,
                                     uint32_t id) {
   auto* comp = static_cast<CompositorImpl*>(wl_resource_get_user_data(r));
@@ -438,10 +444,10 @@ static void CompositorCreateSurface(wl_client* client, wl_resource* r,
   s->client = client;
   s->id = comp->next_object_id++;
   pixman_region32_init(&s->input);
+  pixman_region32_init(&s->opaque);
   s->children.push_back(nullptr);  // the surface itself
   comp->surfaces.push_back(s);
   wl_resource_set_implementation(res, &kSurfaceImpl, s, SurfaceResourceDestroyed);
-  // Clients with wl_compositor v6 like to know the scale up front.
   if (wl_resource_get_version(res) >= WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION) {
     wl_surface_send_preferred_buffer_scale(res, comp->output_scale);
     wl_surface_send_preferred_buffer_transform(res, WL_OUTPUT_TRANSFORM_NORMAL);
@@ -456,7 +462,6 @@ static void CompositorCreateRegion(wl_client* client, wl_resource* r,
     return;
   }
   auto* region = new Region();
-  region->resource = res;
   pixman_region32_init(&region->region);
   wl_resource_set_implementation(res, &kRegionImpl, region, RegionResourceDestroyed);
 }
@@ -478,10 +483,6 @@ static void CompositorBind(wl_client* client, void* data, uint32_t version,
   wl_resource_set_implementation(r, &kCompositorImpl, data, nullptr);
 }
 
-// ===========================================================================
-// wl_subcompositor / wl_subsurface
-// ===========================================================================
-
 static Subsurface* SubsurfaceFromResource(wl_resource* r) {
   return static_cast<Subsurface*>(wl_resource_get_user_data(r));
 }
@@ -499,7 +500,6 @@ static void SubsurfaceSetPosition(wl_client*, wl_resource* r, int32_t x,
   sub->position_pending = true;
 }
 
-// Index of `sibling` inside `parent->children` (nullptr entry = parent).
 static int ChildIndex(Surface* parent, Surface* sibling) {
   for (size_t i = 0; i < parent->children.size(); i++) {
     Subsurface* c = parent->children[i];
@@ -606,7 +606,6 @@ static void SubcompositorGetSubsurface(wl_client* client, wl_resource* r,
                            "surface already has a role");
     return;
   }
-  // Refuse cycles: `parent` must not be a descendant of `s`.
   for (Surface* p = parent; p != nullptr;
        p = p->subsurface ? p->subsurface->parent : nullptr) {
     if (p == s) {
@@ -622,12 +621,13 @@ static void SubcompositorGetSubsurface(wl_client* client, wl_resource* r,
     return;
   }
   auto* sub = new Subsurface();
-  sub->resource = res;
   sub->surface = s;
   sub->parent = parent;
   s->role = SurfaceRole::kSubsurface;
   s->subsurface = sub;
   parent->children.push_back(sub);
+  parent->children_changed = true;
+  s->comp->scene_dirty = true;
   wl_resource_set_implementation(res, &kSubsurfaceImpl, sub,
                                  SubsurfaceResourceDestroyed);
 }
@@ -648,10 +648,6 @@ static void SubcompositorBind(wl_client* client, void* data, uint32_t version,
   }
   wl_resource_set_implementation(r, &kSubcompositorImpl, data, nullptr);
 }
-
-// ===========================================================================
-// wl_output
-// ===========================================================================
 
 static void OutputRelease(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 
@@ -675,13 +671,11 @@ void CompositorImpl::SendOutputInfo(wl_resource* output) {
   int version = wl_resource_get_version(output);
   double lw = view_w > 0 ? view_w : 1280;
   double lh = view_h > 0 ? view_h : 720;
-  // Pretend 96 DPI at scale 1.
   int mm_w = static_cast<int>(lw * 25.4 / 96.0);
   int mm_h = static_cast<int>(lh * 25.4 / 96.0);
   wl_output_send_geometry(output, 0, 0, mm_w, mm_h, WL_OUTPUT_SUBPIXEL_UNKNOWN,
                           "Flutter", "WaylandNativeView",
                           WL_OUTPUT_TRANSFORM_NORMAL);
-  // The mode is expressed in buffer pixels at the advertised integer scale.
   wl_output_send_mode(output, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
                       std::max(1, static_cast<int>(std::lround(lw * output_scale))),
                       std::max(1, static_cast<int>(std::lround(lh * output_scale))),
@@ -720,7 +714,6 @@ static void OutputBind(wl_client* client, void* data, uint32_t version,
     wl_output_send_description(r, "Flutter WaylandNativeView");
   }
   comp->SendOutputInfo(r);
-  // Surfaces of this client that are already visible enter the new output.
   for (Surface* s : comp->surfaces) {
     if (s->client == client && s->entered_output) {
       wl_surface_send_enter(s->resource, r);
@@ -736,10 +729,6 @@ void CompositorImpl::SendSurfaceEnter(Surface* s) {
     if (wl_resource_get_client(r) == s->client) wl_surface_send_enter(s->resource, r);
   }
 }
-
-// ===========================================================================
-// Clients
-// ===========================================================================
 
 struct ClientInfo {
   OwnedListener destroy;
@@ -780,10 +769,6 @@ static void OnClientCreated(wl_listener* l, void* data) {
     comp->callbacks.event(ev);
   }
 }
-
-// ===========================================================================
-// CompositorImpl
-// ===========================================================================
 
 CompositorImpl::CompositorImpl(const CompositorConfig& cfg,
                                CompositorCallbacks cbs)
@@ -888,8 +873,9 @@ CompositorImpl::~CompositorImpl() {
   if (bridge) bridge->owner = nullptr;
   if (publish_idle != 0) g_source_remove(publish_idle);
   if (fallback_timer != 0) g_source_remove(fallback_timer);
+  if (callback_timer != 0) g_source_remove(callback_timer);
   if (refocus_idle != 0) g_source_remove(refocus_idle);
-  publish_idle = fallback_timer = refocus_idle = 0;
+  publish_idle = fallback_timer = callback_timer = refocus_idle = 0;
   if (display != nullptr) {
     wl_display_destroy_clients(display);
     wl_list_remove(&client_created_listener.listener.link);
@@ -905,16 +891,11 @@ CompositorImpl::~CompositorImpl() {
   if (keymap != nullptr) xkb_keymap_unref(keymap);
   if (xkb_ctx != nullptr) xkb_context_unref(xkb_ctx);
   if (keymap_fd >= 0) close(keymap_fd);
-  // Drop the published frame so its contents can be collected.
   if (bridge) {
     std::lock_guard<std::mutex> lock(bridge->mu);
     bridge->snapshot.reset();
   }
 }
-
-// ---------------------------------------------------------------------------
-// Commit handling
-// ---------------------------------------------------------------------------
 
 bool CompositorImpl::IsSynchronized(Subsurface* sub) const {
   for (Subsurface* s = sub; s != nullptr;
@@ -940,7 +921,11 @@ void CompositorImpl::CommitSurface(Surface* s) {
 }
 
 void CompositorImpl::ApplyCachedSubsurfaces(Surface* parent) {
-  // Copy: applying state may re-order children.
+  if (parent->children_changed) {
+    parent->children_changed = false;
+    ScheduleRepaint();
+  }
+  // Applying cached state can reorder children, so iterate a copy.
   std::vector<Subsurface*> kids = parent->children;
   for (Subsurface* sub : kids) {
     if (sub == nullptr) continue;
@@ -1001,7 +986,12 @@ void CompositorImpl::CopyShmBuffer(Surface* s, wl_resource* buffer,
                              "unsupported shm format 0x%x", format);
       return;
   }
-  if (w <= 0 || h <= 0 || stride < w * 4) return;
+  if (w <= 0 || h <= 0 || stride <= 0 ||
+      static_cast<size_t>(w) > SIZE_MAX / 4) return;
+  const size_t row_bytes = static_cast<size_t>(w) * 4;
+  if (row_bytes > static_cast<size_t>(stride) ||
+      static_cast<size_t>(h) > SIZE_MAX / static_cast<size_t>(stride)) return;
+  const size_t full_bytes = row_bytes * static_cast<size_t>(h);
 
   if (s->dmabuf_buffer != nullptr) {
     ReleaseDmabuf(s->dmabuf_buffer);
@@ -1010,78 +1000,138 @@ void CompositorImpl::CopyShmBuffer(Surface* s, wl_resource* buffer,
   s->dmabuf_content.reset();
 
   bool full = false;
-  if (!s->shm || s->shm->width != w || s->shm->height != h) {
-    s->shm = std::make_shared<ShmContent>(bridge->graveyard);
+  // New dimensions or formats need a new object to preserve in-flight snapshots.
+  if (!s->shm || s->shm->width != w || s->shm->height != h ||
+      s->shm->swizzle != swizzle || s->shm->opaque != opaque) {
+    s->shm = std::make_shared<ShmContent>(bridge->graveyard, w, h, swizzle, opaque);
     full = true;
   }
+  ShmContent* c = s->shm.get();
 
-  // Damaged area in buffer coordinates.
-  int x0 = 0, y0 = 0, x1 = w, y1 = h;
+  // Cursor resampling needs a full image, even before a role-less surface becomes a cursor.
+  full = full || s->role == SurfaceRole::kCursor || s->role == SurfaceRole::kNone ||
+         state->dx != 0 || state->dy != 0;
+  constexpr int kMaxUploadRects = 64;
+  constexpr size_t kMaxPendingRects = 128;
+  std::vector<ShmUploadRect> rects;
+  size_t bytes = 0;
   if (!full) {
     pixman_region32_t dmg;
     pixman_region32_init(&dmg);
-    pixman_region32_copy(&dmg, &state->buffer_damage);
-    if (pixman_region32_not_empty(&state->damage)) {
-      if (s->has_viewport_transform()) {
-        // Cropped or scaled surface: refresh the whole buffer.
-        pixman_region32_union_rect(&dmg, &dmg, 0, 0, static_cast<uint32_t>(w),
-                                   static_cast<uint32_t>(h));
-      } else {
-        const int sc = std::max(1, s->scale);
-        pixman_box32_t* e = pixman_region32_extents(&state->damage);
-        pixman_region32_union_rect(
-            &dmg, &dmg, e->x1 * sc, e->y1 * sc,
-            static_cast<uint32_t>(std::max(0, (e->x2 - e->x1) * sc)),
-            static_cast<uint32_t>(std::max(0, (e->y2 - e->y1) * sc)));
+    if (!pixman_region32_intersect_rect(&dmg, &state->buffer_damage, 0, 0,
+                                        static_cast<uint32_t>(w),
+                                        static_cast<uint32_t>(h))) {
+      full = true;
+    }
+    // Complex damage collapses to its extents instead of the whole buffer.
+    auto collapse = [&dmg] {
+      if (pixman_region32_n_rects(&dmg) <= kMaxUploadRects) return;
+      pixman_box32_t extents = *pixman_region32_extents(&dmg);
+      pixman_region32_reset(&dmg, &extents);
+    };
+    collapse();
+
+    // Map sparse damage per rectangle to avoid uploading undamaged gaps.
+    const double sc = std::max(1, s->scale);
+    const double src_x = s->source_w > 0 ? s->source_x * sc : 0;
+    const double src_y = s->source_w > 0 ? s->source_y * sc : 0;
+    const double src_w = s->source_w > 0 ? s->source_w * sc : w;
+    const double src_h = s->source_w > 0 ? s->source_h * sc : h;
+    const double sx = s->destination_w > 0 ? src_w / s->destination_w : sc;
+    const double sy = s->destination_h > 0 ? src_h / s->destination_h : sc;
+    int n_surface = 0;
+    const pixman_box32_t* surface_rects =
+        pixman_region32_rectangles(&state->damage, &n_surface);
+    if (n_surface > kMaxUploadRects) {
+      surface_rects = pixman_region32_extents(&state->damage);
+      n_surface = 1;
+    }
+    for (int i = 0; i < n_surface && !full; ++i) {
+      const auto& r = surface_rects[i];
+      const double left = src_x + static_cast<double>(r.x1) * sx;
+      const double top = src_y + static_cast<double>(r.y1) * sy;
+      const double right = src_x + static_cast<double>(r.x2) * sx;
+      const double bottom = src_y + static_cast<double>(r.y2) * sy;
+      if (!std::isfinite(left) || !std::isfinite(top) ||
+          !std::isfinite(right) || !std::isfinite(bottom)) {
+        full = true;
+        break;
+      }
+      // Clamp before casting to avoid overflow from extreme client damage.
+      const int x0 = static_cast<int>(std::clamp(std::floor(left), 0.0, double(w)));
+      const int y0 = static_cast<int>(std::clamp(std::floor(top), 0.0, double(h)));
+      const int x1 = static_cast<int>(std::clamp(std::ceil(right), 0.0, double(w)));
+      const int y1 = static_cast<int>(std::clamp(std::ceil(bottom), 0.0, double(h)));
+      if (x1 > x0 && y1 > y0 &&
+          !pixman_region32_union_rect(&dmg, &dmg, x0, y0,
+                                     static_cast<uint32_t>(x1 - x0),
+                                     static_cast<uint32_t>(y1 - y0))) {
+        full = true;
+      }
+      collapse();
+    }
+    if (!full) {
+      int n = 0;
+      const pixman_box32_t* boxes = pixman_region32_rectangles(&dmg, &n);
+      rects.reserve(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i) {
+        const auto& r = boxes[i];
+        rects.push_back({r.x1, r.y1, r.x2 - r.x1, r.y2 - r.y1, bytes});
+        bytes += static_cast<size_t>(r.x2 - r.x1) * (r.y2 - r.y1) * 4;
+      }
+      // Clipped, disjoint patches cannot overflow. Large damage becomes one bounding-box
+      // patch, which still skips undamaged rows such as a static header bar.
+      if (bytes > full_bytes / 2) {
+        const pixman_box32_t* e = pixman_region32_extents(&dmg);
+        rects.assign(1, {e->x1, e->y1, e->x2 - e->x1, e->y2 - e->y1, 0});
+        bytes = static_cast<size_t>(e->x2 - e->x1) * static_cast<size_t>(e->y2 - e->y1) * 4;
+        full = bytes == full_bytes;
       }
     }
-    if (state->dx != 0 || state->dy != 0) {
-      pixman_region32_union_rect(&dmg, &dmg, 0, 0, static_cast<uint32_t>(w),
-                                 static_cast<uint32_t>(h));
-    }
-    pixman_box32_t* e = pixman_region32_extents(&dmg);
-    x0 = std::clamp(e->x1, 0, w);
-    y0 = std::clamp(e->y1, 0, h);
-    x1 = std::clamp(e->x2, 0, w);
-    y1 = std::clamp(e->y2, 0, h);
     pixman_region32_fini(&dmg);
   }
 
-  ShmContent* c = s->shm.get();
-  {
+  if (!full && bytes != 0) {
     std::lock_guard<std::mutex> lock(c->mu);
-    if (full) {
-      c->width = w;
-      c->height = h;
-      c->pixels.resize(static_cast<size_t>(w) * h * 4);
-      c->dirty_full = true;
+    size_t pending_bytes = 0, pending_rects = 0;
+    // Limit hidden/occluded surfaces to two frames' worth of pending pixels.
+    const size_t max_bytes = full_bytes > SIZE_MAX / 2 ? SIZE_MAX : full_bytes * 2;
+    for (const auto& p : c->pending) {
+      pending_bytes += p->pixels.size();
+      pending_rects += p->rects.size();
     }
-    c->swizzle = swizzle;
-    c->opaque = opaque;
-    if (x1 > x0 && y1 > y0) {
-      wl_shm_buffer_begin_access(shm);
-      const uint8_t* src = static_cast<const uint8_t*>(wl_shm_buffer_get_data(shm));
-      const size_t row_bytes = static_cast<size_t>(x1 - x0) * 4;
-      for (int y = y0; y < y1; y++) {
-        memcpy(&c->pixels[(static_cast<size_t>(y) * w + x0) * 4],
-               src + static_cast<size_t>(y) * stride + static_cast<size_t>(x0) * 4,
-               row_bytes);
+    if (bytes > max_bytes - pending_bytes ||
+        rects.size() > kMaxPendingRects - pending_rects) full = true;
+  }
+  if (full) {
+    rects.clear();
+    rects.push_back({0, 0, w, h, 0});
+    bytes = full_bytes;
+  }
+
+  if (bytes != 0) {
+    auto upload = c->staging_pool->Acquire(bytes);
+    upload->full = full;
+    upload->rects = std::move(rects);
+    // Growing must not copy the obsolete frame to a larger allocation.
+    if (upload->pixels.capacity() < bytes) upload->pixels.clear();
+    upload->pixels.resize(bytes);
+    wl_shm_buffer_begin_access(shm);
+    const auto* src = static_cast<const uint8_t*>(wl_shm_buffer_get_data(shm));
+    for (const auto& r : upload->rects) {
+      const size_t packed_stride = static_cast<size_t>(r.width) * 4;
+      for (int y = 0; y < r.height; ++y) {
+        memcpy(upload->pixels.data() + r.offset + static_cast<size_t>(y) * packed_stride,
+               src + static_cast<size_t>(r.y + y) * stride + static_cast<size_t>(r.x) * 4,
+               packed_stride);
       }
-      wl_shm_buffer_end_access(shm);
-      if (!c->dirty_full) {
-        if (c->dirty_x1 <= c->dirty_x0 || c->dirty_y1 <= c->dirty_y0) {
-          c->dirty_x0 = x0;
-          c->dirty_y0 = y0;
-          c->dirty_x1 = x1;
-          c->dirty_y1 = y1;
-        } else {
-          c->dirty_x0 = std::min(c->dirty_x0, x0);
-          c->dirty_y0 = std::min(c->dirty_y0, y0);
-          c->dirty_x1 = std::max(c->dirty_x1, x1);
-          c->dirty_y1 = std::max(c->dirty_y1, y1);
-        }
-      }
-      c->version++;
+    }
+    wl_shm_buffer_end_access(shm);
+    {
+      std::lock_guard<std::mutex> lock(c->mu);
+      upload->version = ++c->version;
+      if (full) c->pending.clear();
+      c->pending.push_back(upload);
     }
   }
   s->buffer_width = w;
@@ -1089,7 +1139,53 @@ void CompositorImpl::CopyShmBuffer(Surface* s, wl_resource* buffer,
   s->has_content = true;
 }
 
+static void AccumulateSurfaceDamage(Surface* s, SurfaceState* st) {
+  const double width = s->width(), height = s->height();
+  if (width <= 0 || height <= 0) return;
+  auto add = [&](double x0, double y0, double x1, double y1) {
+    const int l = static_cast<int>(std::floor(std::clamp(x0 - 1, 0.0, width)));
+    const int t = static_cast<int>(std::floor(std::clamp(y0 - 1, 0.0, height)));
+    const int r = static_cast<int>(std::ceil(std::clamp(x1 + 1, 0.0, width)));
+    const int b = static_cast<int>(std::ceil(std::clamp(y1 + 1, 0.0, height)));
+    s->damage.Add(l, t, r - l, b - t);
+  };
+  int count = 0;
+  const pixman_box32_t* rects = pixman_region32_rectangles(&st->damage, &count);
+  for (int i = 0; i < count; ++i) {
+    add(rects[i].x1, rects[i].y1, rects[i].x2, rects[i].y2);
+  }
+  const double scale = std::max(1, s->scale);
+  const double src_x = s->source_w > 0 ? s->source_x * scale : 0;
+  const double src_y = s->source_w > 0 ? s->source_y * scale : 0;
+  const double src_w = s->source_w > 0 ? s->source_w * scale : s->buffer_width;
+  const double src_h = s->source_w > 0 ? s->source_h * scale : s->buffer_height;
+  if (src_w <= 0 || src_h <= 0) return;
+  rects = pixman_region32_rectangles(&st->buffer_damage, &count);
+  for (int i = 0; i < count; ++i) {
+    add((rects[i].x1 - src_x - 1) * width / src_w,
+        (rects[i].y1 - src_y - 1) * height / src_h,
+        (rects[i].x2 - src_x + 1) * width / src_w,
+        (rects[i].y2 - src_y + 1) * height / src_h);
+  }
+}
+
 void CompositorImpl::ApplySurfaceState(Surface* s, SurfaceState* st) {
+  const bool was_mapped = IsSurfaceMapped(s);
+  const int old_w = s->width(), old_h = s->height();
+  const bool old_content = s->has_content;
+  const ShmContent* old_shm = s->shm.get();
+  const bool transform_changed =
+      (st->has_scale && st->scale != s->scale) ||
+      (st->has_viewport_source &&
+       (st->source_x != s->source_x || st->source_y != s->source_y ||
+        st->source_w != s->source_w || st->source_h != s->source_h)) ||
+      (st->has_viewport_destination &&
+       (st->destination_w != s->destination_w || st->destination_h != s->destination_h));
+  const bool opaque_changed = st->has_opaque &&
+      !pixman_region32_equal(&s->opaque, &st->opaque);
+  const bool pixels_changed = st->attached ||
+      pixman_region32_not_empty(&st->damage) ||
+      pixman_region32_not_empty(&st->buffer_damage);
   if (st->has_scale) s->scale = st->scale;
   if (st->has_viewport_source) {
     s->source_x = st->source_x;
@@ -1108,7 +1204,6 @@ void CompositorImpl::ApplySurfaceState(Surface* s, SurfaceState* st) {
       DropContent(s);
     } else if (wl_shm_buffer_get(buffer) != nullptr) {
       CopyShmBuffer(s, buffer, st);
-      // The pixels were copied: the client may reuse the buffer right away.
       wl_buffer_send_release(buffer);
     } else if (DmabufBuffer* db = DmabufBufferFromResource(buffer)) {
       if (s->dmabuf_buffer != db) {
@@ -1132,19 +1227,18 @@ void CompositorImpl::ApplySurfaceState(Surface* s, SurfaceState* st) {
     }
   }
 
+  if (st->has_opaque) pixman_region32_copy(&s->opaque, &st->opaque);
   if (st->has_input) {
     s->input_infinite = st->input_infinite;
     pixman_region32_copy(&s->input, &st->input);
   }
 
-  // Frame callbacks fire once the next published frame was presented.
-  FrameCallback* fc;
-  FrameCallback* tmp;
-  wl_list_for_each_safe(fc, tmp, &st->frame_callbacks, link) {
-    wl_list_remove(&fc->link);
-    fc->seq = published_seq + 1;
-    wl_list_insert(frame_callbacks.prev, &fc->link);
-  }
+  const bool geometry_changed = transform_changed || old_w != s->width() ||
+      old_h != s->height() || old_content != s->has_content;
+  s->full_damage |= geometry_changed || opaque_changed || old_shm != s->shm.get();
+  AccumulateSurfaceDamage(s, st);
+  const bool cursor_changed = pixels_changed || transform_changed ||
+      st->dx != 0 || st->dy != 0;
 
   // Offsetting the pointer surface moves the hotspot the other way.
   if (s == cursor_surface) {
@@ -1154,15 +1248,33 @@ void CompositorImpl::ApplySurfaceState(Surface* s, SurfaceState* st) {
 
   st->Reset();
 
-  if (!ValidateViewport(s)) return;  // the client is being disconnected
+  if (!ValidateViewport(s)) return;
+  if (geometry_changed && s->role != SurfaceRole::kCursor) scene_dirty = true;
   if (s->role == SurfaceRole::kXdg && s->xdg != nullptr) XdgSurfaceCommit(s->xdg);
-  if (s->role == SurfaceRole::kCursor && s == cursor_surface) UpdateCursor();
-  if (s->has_content && (s->role != SurfaceRole::kCursor)) {
-    if (IsSurfaceMapped(s)) SendSurfaceEnter(s);
+  if (s->role == SurfaceRole::kCursor && s == cursor_surface && cursor_changed) {
+    UpdateCursor();
   }
-
+  const bool mapped = IsSurfaceMapped(s);
+  if (mapped) SendSurfaceEnter(s);
+  if (s->role != SurfaceRole::kCursor && (was_mapped || mapped) &&
+      (pixels_changed || geometry_changed || opaque_changed)) {
+    ScheduleRepaint(geometry_changed);
+  }
   ApplyCachedSubsurfaces(s);
-  ScheduleRepaint();
+
+  FrameCallback* fc;
+  FrameCallback* tmp;
+  const bool needs_present = publish_idle != 0 && s->role != SurfaceRole::kCursor;
+  wl_list_for_each_safe(fc, tmp, &st->frame_callbacks, link) {
+    wl_list_remove(&fc->link);
+    fc->seq = s->role == SurfaceRole::kCursor ? 0 : published_seq + (needs_present ? 1 : 0);
+    fc->not_before_us = needs_present ? 0 : g_get_monotonic_time() + 16667;
+    wl_list_insert(frame_callbacks.prev, &fc->link);
+  }
+  if (!wl_list_empty(&frame_callbacks)) {
+    if (!needs_present) ArmCallbackTimer();
+    ArmFallbackTimer();
+  }
 }
 
 bool CompositorImpl::IsSurfaceMapped(Surface* s) const {
@@ -1178,6 +1290,8 @@ bool CompositorImpl::IsSurfaceMapped(Surface* s) const {
 }
 
 void CompositorImpl::DestroySurface(Surface* s) {
+  const bool was_mapped = IsSurfaceMapped(s);
+  scene_dirty = true;
   OnSurfaceGone(s);
   if (s->xdg != nullptr) {
     XdgSurface* xs = s->xdg;
@@ -1198,43 +1312,57 @@ void CompositorImpl::DestroySurface(Surface* s) {
     s->dmabuf_buffer = nullptr;
   }
   if (s->viewport != nullptr) {
-    s->viewport->surface = nullptr;  // later requests raise no_surface
+    s->viewport->surface = nullptr;
     s->viewport = nullptr;
   }
   pixman_region32_fini(&s->input);
+  pixman_region32_fini(&s->opaque);
   surfaces.erase(std::remove(surfaces.begin(), surfaces.end(), s), surfaces.end());
   delete s;
-  ScheduleRepaint();
+  if (was_mapped) ScheduleRepaint();
 }
 
 void CompositorImpl::ReleaseDmabuf(DmabufBuffer* db) {
   if (db->users > 0) db->users--;
   if (db->users > 0 || db->resource == nullptr) return;
+  // Unmapped buffers may never have entered a snapshot, or their last use has retired.
+  if (db->release_after_seq == 0 || db->release_after_seq < bridge->presented_seq.load()) {
+    wl_buffer_send_release(db->resource);
+    return;
+  }
   if (!db->release_pending) {
     db->release_pending = true;
     pending_releases.push_back(db);
   }
-  // The newest frame that can still sample it is the latest published one.
-  db->release_after_seq = published_seq;
   ArmFallbackTimer();
 }
 
-// ---------------------------------------------------------------------------
-// Scene
-// ---------------------------------------------------------------------------
+static void AppendSurfaceTree(std::vector<CompositorImpl::SceneEntry>& scene,
+                              Surface* s, double x, double y) {
+  for (Subsurface* child : s->children) {
+    if (child == nullptr) {
+      if (s->has_content) {
+        s->global_x = x;
+        s->global_y = y;
+        scene.push_back({s, x, y});
+      }
+    } else if (child->surface && child->surface->has_content) {
+      AppendSurfaceTree(scene, child->surface, x + child->x, y + child->y);
+    }
+  }
+}
 
 void CompositorImpl::UpdateSceneGeometry() {
+  if (!scene_dirty) return;
   for (XdgSurface* xs : toplevels) {
     if (!xs->mapped || xs->surface == nullptr) continue;
     Box g = xs->EffectiveGeometry();
     double gx, gy;
     if (xs->parent == nullptr) {
-      // Application windows fill the view.
       gx = -g.x;
       gy = -g.y;
     } else {
-      // Dialogs are centred; if larger than the view, their top-left corner
-      // (title bar) stays visible.
+      // Keep oversized dialogs' title bars visible.
       gx = std::max(std::floor((view_w - g.width) / 2.0), 0.0) - g.x;
       gy = std::max(std::floor((view_h - g.height) / 2.0), 0.0) - g.y;
     }
@@ -1248,37 +1376,39 @@ void CompositorImpl::UpdateSceneGeometry() {
     xs->surface->global_x = pg.x + xs->popup_box.x - g.x;
     xs->surface->global_y = pg.y + xs->popup_box.y - g.y;
   }
+  scene.clear();
+  for (XdgSurface* xs : toplevels) {
+    if (xs->mapped) AppendSurfaceTree(scene, xs->surface, xs->surface->global_x,
+                                      xs->surface->global_y);
+  }
+  for (XdgSurface* xs : popups) {
+    if (xs->mapped) AppendSurfaceTree(scene, xs->surface, xs->surface->global_x,
+                                      xs->surface->global_y);
+  }
+  scene_dirty = false;
 }
 
 Surface* CompositorImpl::SurfaceAt(double x, double y, double* sx, double* sy) {
   UpdateSceneGeometry();
-  struct Hit {
-    Surface* s;
-    double x, y;
-  };
-  std::vector<Hit> hits;
-  ForEachVisibleSurface([&](Surface* s, double gx, double gy) {
-    s->global_x = gx;
-    s->global_y = gy;
-    hits.push_back({s, gx, gy});
-  });
-  for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
+  for (auto it = scene.rbegin(); it != scene.rend(); ++it) {
+    Surface* s = it->surface;
     double lx = x - it->x;
     double ly = y - it->y;
-    if (lx < 0 || ly < 0 || lx >= it->s->width() || ly >= it->s->height()) continue;
-    if (!it->s->input_infinite &&
-        !pixman_region32_contains_point(&it->s->input, static_cast<int>(std::floor(lx)),
+    if (lx < 0 || ly < 0 || lx >= s->width() || ly >= s->height()) continue;
+    if (!s->input_infinite &&
+        !pixman_region32_contains_point(&s->input, static_cast<int>(std::floor(lx)),
                                         static_cast<int>(std::floor(ly)), nullptr)) {
       continue;
     }
     *sx = lx;
     *sy = ly;
-    return it->s;
+    return s;
   }
   return nullptr;
 }
 
-void CompositorImpl::ScheduleRepaint() {
+void CompositorImpl::ScheduleRepaint(bool geometry_changed) {
+  scene_dirty |= geometry_changed;
   if (destroying || publish_idle != 0) return;
   publish_idle = g_idle_add_full(
       G_PRIORITY_DEFAULT,
@@ -1289,6 +1419,19 @@ void CompositorImpl::ScheduleRepaint() {
         return G_SOURCE_REMOVE;
       },
       this, nullptr);
+}
+
+static void AddOutputDamage(DamageRegion* damage, const Snapshot& snap,
+                            double x0, double y0, double x1, double y1) {
+  const int l = static_cast<int>(std::floor(std::clamp(x0 * snap.scale, 0.0,
+                                                     double(snap.out_w))));
+  const int t = static_cast<int>(std::floor(std::clamp(y0 * snap.scale, 0.0,
+                                                     double(snap.out_h))));
+  const int r = static_cast<int>(std::ceil(std::clamp(x1 * snap.scale, 0.0,
+                                                    double(snap.out_w))));
+  const int b = static_cast<int>(std::ceil(std::clamp(y1 * snap.scale, 0.0,
+                                                    double(snap.out_h))));
+  damage->Add(l, t, r - l, b - t);
 }
 
 void CompositorImpl::PublishSnapshot() {
@@ -1304,35 +1447,83 @@ void CompositorImpl::PublishSnapshot() {
   snap->bg[1] = ((bg >> 8) & 0xff) / 255.0f * a;
   snap->bg[2] = (bg & 0xff) / 255.0f * a;
   snap->bg[3] = a;
-  ForEachVisibleSurface([&](Surface* s, double x, double y) {
-    s->global_x = x;
-    s->global_y = y;
+  for (const SceneEntry& entry : scene) {
+    Surface* s = entry.surface;
+    const double x = entry.x, y = entry.y;
     DrawItem item;
+    item.surface_id = s->id;
     item.dmabuf = s->dmabuf_content;
+    if (s->dmabuf_buffer) s->dmabuf_buffer->release_after_seq = snap->seq;
     if (!item.dmabuf) item.shm = s->shm;
-    if (!item.dmabuf && !item.shm) return;
+    if (!item.dmabuf && !item.shm) continue;
     item.x = x;
     item.y = y;
     item.w = s->width();
     item.h = s->height();
+    if (item.shm) {
+      std::lock_guard<std::mutex> lock(item.shm->mu);
+      item.shm_version = item.shm->version;
+      item.shm_uploads = item.shm->pending;
+    }
+    const pixman_box32_t bounds = {0, 0, s->width(), s->height()};
+    // Linear filtering at a viewport crop can sample outside the opaque region.
+    item.opaque = s->source_w <= 0 && bounds.x2 > 0 && bounds.y2 > 0 &&
+                  pixman_region32_contains_rectangle(&s->opaque, &bounds) == PIXMAN_REGION_IN;
     if (s->source_w > 0 && s->buffer_width > 0 && s->buffer_height > 0) {
-      // Source rectangle: surface-local units before scaling -> buffer pixels.
       const double sc = std::max(1, s->scale);
       item.u0 = static_cast<float>(s->source_x * sc / s->buffer_width);
       item.v0 = static_cast<float>(s->source_y * sc / s->buffer_height);
       item.u1 = static_cast<float>((s->source_x + s->source_w) * sc / s->buffer_width);
       item.v1 = static_cast<float>((s->source_y + s->source_h) * sc / s->buffer_height);
     }
+    if (s->full_damage) {
+      AddOutputDamage(&snap->damage, *snap, x, y, x + item.w, y + item.h);
+    } else {
+      int count = 0;
+      const pixman_box32_t* rects = pixman_region32_rectangles(&s->damage.region, &count);
+      for (int i = 0; i < count; ++i) {
+        AddOutputDamage(&snap->damage, *snap, x + rects[i].x1, y + rects[i].y1,
+                        x + rects[i].x2, y + rects[i].y2);
+      }
+    }
+    s->damage.Clear();
+    s->full_damage = false;
     snap->items.push_back(std::move(item));
-  });
+  }
   {
     std::lock_guard<std::mutex> lock(bridge->mu);
+    const auto& old = bridge->snapshot;
+    if (!old || old->out_w != snap->out_w || old->out_h != snap->out_h ||
+        old->scale != snap->scale || memcmp(old->bg, snap->bg, sizeof(snap->bg)) != 0) {
+      snap->damage.Add(0, 0, snap->out_w, snap->out_h);
+    } else {
+      const size_t count = std::max(old->items.size(), snap->items.size());
+      for (size_t i = 0; i < count; ++i) {
+        const DrawItem* a = i < old->items.size() ? &old->items[i] : nullptr;
+        const DrawItem* b = i < snap->items.size() ? &snap->items[i] : nullptr;
+        if (a && b && a->surface_id == b->surface_id && a->x == b->x &&
+            a->y == b->y && a->w == b->w && a->h == b->h && a->u0 == b->u0 &&
+            a->v0 == b->v0 && a->u1 == b->u1 && a->v1 == b->v1 &&
+            a->opaque == b->opaque) continue;
+        if (a) AddOutputDamage(&snap->damage, *snap, a->x, a->y, a->x + a->w, a->y + a->h);
+        if (b) AddOutputDamage(&snap->damage, *snap, b->x, b->y, b->x + b->w, b->y + b->h);
+      }
+    }
+    // Accumulate damage for every output so skipped snapshots cannot lose updates.
+    for (DamageRegion& damage : bridge->pending_damage) damage.Add(snap->damage);
+    bridge->snapshot_seq = snap->seq;
     bridge->snapshot = std::move(snap);
   }
+  bridge->wake.notify_all();
+  // Overlap Flutter's vsync wait with rendering; the renderer asks again if Flutter is early.
   if (callbacks.frame_available) callbacks.frame_available();
   if (!wl_list_empty(&frame_callbacks) || !pending_releases.empty()) {
     ArmFallbackTimer();
   }
+}
+
+void CompositorImpl::OnRendered() {
+  if (!destroying && callbacks.frame_available) callbacks.frame_available();
 }
 
 void CompositorImpl::OnPresented(uint64_t seq) {
@@ -1347,15 +1538,51 @@ void CompositorImpl::OnPresented(uint64_t seq) {
   wl_display_flush_clients(display);
 }
 
+void CompositorImpl::ArmCallbackTimer() {
+  if (destroying) return;
+  int64_t deadline = G_MAXINT64;
+  const uint64_t presented = bridge->presented_seq.load();
+  FrameCallback* fc;
+  wl_list_for_each(fc, &frame_callbacks, link) {
+    if (fc->not_before_us != 0 && fc->seq <= presented)
+      deadline = std::min(deadline, fc->not_before_us);
+  }
+  if (deadline == G_MAXINT64) {
+    if (callback_timer) g_source_remove(callback_timer);
+    callback_timer = 0;
+    return;
+  }
+  if (callback_timer) {
+    g_source_set_ready_time(g_main_context_find_source_by_id(nullptr, callback_timer), deadline);
+    return;
+  }
+  GSource* timer = g_timeout_source_new(0);
+  g_source_set_callback(
+      timer,
+      [](gpointer data) -> gboolean {
+        auto* self = static_cast<CompositorImpl*>(data);
+        self->callback_timer = 0;
+        self->FireFrameCallbacks(self->bridge->presented_seq.load());
+        wl_display_flush_clients(self->display);
+        return G_SOURCE_REMOVE;
+      },
+      this, nullptr);
+  g_source_set_ready_time(timer, deadline);
+  callback_timer = g_source_attach(timer, nullptr);
+  g_source_unref(timer);
+}
+
 void CompositorImpl::FireFrameCallbacks(uint64_t seq) {
-  const uint32_t now = NowMs();
+  const int64_t now_us = g_get_monotonic_time();
+  const uint32_t now = static_cast<uint32_t>(now_us / 1000);
   FrameCallback* fc;
   FrameCallback* tmp;
   wl_list_for_each_safe(fc, tmp, &frame_callbacks, link) {
-    if (fc->seq > seq) continue;
+    if (fc->seq > seq || fc->not_before_us > now_us) continue;
     wl_callback_send_done(fc->resource, now);
-    wl_resource_destroy(fc->resource);  // unlinks and frees `fc`
+    wl_resource_destroy(fc->resource);
   }
+  ArmCallbackTimer();
 }
 
 void CompositorImpl::ProcessReleases(uint64_t seq) {
@@ -1372,8 +1599,7 @@ void CompositorImpl::ProcessReleases(uint64_t seq) {
 }
 
 void CompositorImpl::ArmFallbackTimer() {
-  // When the Flutter texture is not on screen nothing gets presented. Keep
-  // clients alive (at a low rate) instead of starving them forever.
+  // Offscreen Flutter textures are not presented; throttle clients without starving them.
   if (destroying || fallback_timer != 0) return;
   fallback_timer = g_timeout_add(
       500,
@@ -1383,14 +1609,13 @@ void CompositorImpl::ArmFallbackTimer() {
         self->FireFrameCallbacks(self->published_seq);
         self->ProcessReleases(self->published_seq + 1);
         wl_display_flush_clients(self->display);
+        if (!wl_list_empty(&self->frame_callbacks) || !self->pending_releases.empty()) {
+          self->ArmFallbackTimer();
+        }
         return G_SOURCE_REMOVE;
       },
       this);
 }
-
-// ---------------------------------------------------------------------------
-// API entry points
-// ---------------------------------------------------------------------------
 
 void CompositorImpl::Resize(double w, double h, double ratio) {
   if (w < 0) w = 0;
@@ -1400,8 +1625,7 @@ void CompositorImpl::Resize(double w, double h, double ratio) {
   view_w = w;
   view_h = h;
   dpr = ratio;
-  int new_scale = std::max(1, static_cast<int>(std::ceil(dpr - 0.01)));
-  output_scale = new_scale;
+  output_scale = std::max(1, static_cast<int>(std::ceil(dpr - 0.01)));
   BroadcastOutputInfo();
   for (XdgSurface* xs : toplevels) SendToplevelConfigure(xs, false);
   ScheduleRepaint();
@@ -1412,7 +1636,8 @@ void CompositorImpl::RequestCapture(const std::string& path) {
     std::lock_guard<std::mutex> lock(bridge->mu);
     bridge->capture_path = path;
   }
-  ScheduleRepaint();
+  bridge->wake.notify_all();
+  ScheduleRepaint(false);
 }
 
 void CompositorImpl::CloseToplevels() {
@@ -1421,10 +1646,6 @@ void CompositorImpl::CloseToplevels() {
   }
   wl_display_flush_clients(display);
 }
-
-// ===========================================================================
-// Public wrapper
-// ===========================================================================
 
 std::unique_ptr<Compositor> Compositor::Create(const CompositorConfig& config,
                                                CompositorCallbacks callbacks,
@@ -1449,7 +1670,6 @@ bool Compositor::dmabuf_enabled() const { return impl_->dmabuf_global != nullptr
 
 void Compositor::Resize(double w, double h, double dpr) { impl_->Resize(w, h, dpr); }
 void Compositor::SetInputEnabled(bool enabled) { impl_->SetInputEnabled(enabled); }
-bool Compositor::input_enabled() const { return impl_->input_enabled; }
 void Compositor::SetHostActive(bool active) { impl_->SetHostActive(active); }
 
 void Compositor::PointerEvent(PointerPhase phase, double x, double y,

@@ -84,6 +84,22 @@ void main() {
     ]);
   }, skip: skip);
 
+  test('input and focus bypass the method channel and tolerate a missing plugin', () async {
+    final controller = await WaylandNativeViewController.create();
+    addTearDown(controller.dispose);
+    calls.clear();
+
+    // Under `flutter test` the plugin library is absent, so the FFI calls are dropped.
+    controller
+      ..sendPointer(1, 10, 20, 1, 3)
+      ..sendScroll(10, 20, 0, 40, 4)
+      ..sendKey(30, true, 5)
+      ..sendTouch(0, 1, 10, 20, 6);
+    await controller.setFocus(true, <int>[30]);
+
+    expect(calls, isEmpty);
+  }, skip: skip);
+
   test('toplevel events update the controller state', () async {
     final controller = await WaylandNativeViewController.create();
     addTearDown(controller.dispose);

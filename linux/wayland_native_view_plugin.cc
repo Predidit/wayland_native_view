@@ -4,6 +4,7 @@
 #include <gtk/gtk.h>
 
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -15,22 +16,21 @@
 namespace {
 
 constexpr char kChannelName[] = "wayland_native_view";
-constexpr char kInputChannelName[] = "wayland_native_view/input";
-
-// Input message kinds (first two list elements are [viewId, kind]).
-enum InputKind : int64_t {
-  kInputPointer = 0,  // [id, 0, phase, x, y, buttons, timeMs]
-  kInputScroll = 1,   // [id, 1, x, y, dx, dy, timeMs, source, stop]
-  kInputKey = 2,      // [id, 2, evdevCode, pressed, timeMs]
-  kInputTouch = 3,    // [id, 3, phase, pointerId, x, y, timeMs]
-};
 
 struct ViewEntry {
-  int64_t id = 0;
   std::unique_ptr<wnv::Compositor> compositor;
   FlTexture* texture = nullptr;
-  int64_t texture_id = 0;
+  // Pressed keys staged by wnv_input_focus_key for the next wnv_input_focus.
+  std::vector<uint32_t> focus_keys;
 };
+
+// Every live view of every plugin instance (one per engine), by process-unique id, so the FFI
+// entry points can address views without a plugin pointer. Main thread only.
+std::map<int64_t, ViewEntry*>& LiveViews() {
+  static auto* views = new std::map<int64_t, ViewEntry*>();
+  return *views;
+}
+int64_t g_next_view_id = 1;
 
 }  // namespace
 
@@ -43,24 +43,17 @@ struct _WaylandNativeViewPlugin {
   FlPluginRegistrar* registrar;
   FlTextureRegistrar* texture_registrar;
   FlMethodChannel* channel;
-  FlBasicMessageChannel* input_channel;
   std::map<int64_t, std::unique_ptr<ViewEntry>>* views;
-  int64_t next_view_id;
   // Cursor that Flutter had set before a client cursor replaced it.
   GdkCursor* saved_cursor;
   gboolean cursor_overridden;
-  // The client cursor we installed last (owned), compared by identity to tell
-  // whether Flutter has changed the cursor since.
+  // Owned; identity detects later Flutter cursor changes.
   GdkCursor* applied_cursor;
   // The toplevel GtkWindow showing Flutter (weak), watched for activation.
   GtkWindow* host_window;
 };
 
 G_DEFINE_TYPE(WaylandNativeViewPlugin, wayland_native_view_plugin, g_object_get_type())
-
-// ---------------------------------------------------------------------------
-// Helpers for FlValue maps
-// ---------------------------------------------------------------------------
 
 static FlValue* MapLookup(FlValue* map, const char* key) {
   if (map == nullptr || fl_value_get_type(map) != FL_VALUE_TYPE_MAP) return nullptr;
@@ -99,37 +92,12 @@ static std::string MapString(FlValue* map, const char* key) {
   return fl_value_get_string(v);
 }
 
-static double ListDouble(FlValue* list, size_t i) {
-  if (i >= fl_value_get_length(list)) return 0;
-  FlValue* v = fl_value_get_list_value(list, i);
-  if (fl_value_get_type(v) == FL_VALUE_TYPE_FLOAT) return fl_value_get_float(v);
-  if (fl_value_get_type(v) == FL_VALUE_TYPE_INT) return static_cast<double>(fl_value_get_int(v));
-  if (fl_value_get_type(v) == FL_VALUE_TYPE_BOOL) return fl_value_get_bool(v) ? 1 : 0;
-  return 0;
-}
-
-static int64_t ListInt(FlValue* list, size_t i) {
-  if (i >= fl_value_get_length(list)) return 0;
-  FlValue* v = fl_value_get_list_value(list, i);
-  if (fl_value_get_type(v) == FL_VALUE_TYPE_INT) return fl_value_get_int(v);
-  if (fl_value_get_type(v) == FL_VALUE_TYPE_FLOAT) {
-    return static_cast<int64_t>(fl_value_get_float(v));
-  }
-  if (fl_value_get_type(v) == FL_VALUE_TYPE_BOOL) return fl_value_get_bool(v) ? 1 : 0;
-  return 0;
-}
-
 static ViewEntry* FindView(WaylandNativeViewPlugin* self, int64_t id) {
   auto it = self->views->find(id);
   return it == self->views->end() ? nullptr : it->second.get();
 }
 
-// ---------------------------------------------------------------------------
-// Host window activation
-// ---------------------------------------------------------------------------
-
-// Embedded clients are activated only while the window showing Flutter is the
-// active window, as they would be if they were real windows of the desktop.
+// Embedded clients share the host window's activation state.
 static void OnHostActiveChanged(GtkWindow* window, GParamSpec*, gpointer user_data) {
   auto* self = static_cast<WaylandNativeViewPlugin*>(user_data);
   const bool active = gtk_window_is_active(window);
@@ -140,7 +108,6 @@ static void OnHostActiveChanged(GtkWindow* window, GParamSpec*, gpointer user_da
   for (auto& kv : *self->views) kv.second->compositor->SetHostActive(active);
 }
 
-// Starts watching the host window on first use; returns whether it is active.
 static bool WatchHostWindow(WaylandNativeViewPlugin* self) {
   if (self->host_window == nullptr) {
     FlView* view = fl_plugin_registrar_get_view(self->registrar);
@@ -161,10 +128,6 @@ static void UnwatchHostWindow(WaylandNativeViewPlugin* self) {
   self->host_window = nullptr;
 }
 
-// ---------------------------------------------------------------------------
-// Cursor
-// ---------------------------------------------------------------------------
-
 static GdkWindow* FlutterWindow(WaylandNativeViewPlugin* self) {
   FlView* view = fl_plugin_registrar_get_view(self->registrar);
   if (view == nullptr) return nullptr;
@@ -176,8 +139,7 @@ static void ApplyClientCursor(WaylandNativeViewPlugin* self, const wnv::CursorIm
   if (window == nullptr) return;
   GdkCursor* current = gdk_window_get_cursor(window);
   if (img == nullptr) {
-    // Pointer left the client. Put Flutter's cursor back, unless Flutter has
-    // already installed a new one for whatever is under the pointer now.
+    // Restore Flutter's cursor only if Flutter has not replaced ours.
     if (self->cursor_overridden && current == self->applied_cursor) {
       gdk_window_set_cursor(window, self->saved_cursor);
     }
@@ -227,10 +189,6 @@ static void ApplyClientCursor(WaylandNativeViewPlugin* self, const wnv::CursorIm
   self->applied_cursor = cursor;  // takes our reference
 }
 
-// ---------------------------------------------------------------------------
-// Events to Dart
-// ---------------------------------------------------------------------------
-
 static const char* EventTypeName(wnv::CompositorEvent::Type type) {
   switch (type) {
     case wnv::CompositorEvent::Type::kClientConnected: return "clientConnected";
@@ -258,10 +216,6 @@ static void SendEvent(WaylandNativeViewPlugin* self, int64_t view_id,
   fl_method_channel_invoke_method(self->channel, "onEvent", map, nullptr, nullptr, nullptr);
 }
 
-// ---------------------------------------------------------------------------
-// Method channel
-// ---------------------------------------------------------------------------
-
 static FlMethodResponse* HandleCreate(WaylandNativeViewPlugin* self, FlValue* args) {
   wnv::CompositorConfig config;
   const std::string mode = MapString(args, "windowMode");
@@ -281,9 +235,8 @@ static FlMethodResponse* HandleCreate(WaylandNativeViewPlugin* self, FlValue* ar
   config.background_argb = static_cast<uint32_t>(MapInt(args, "background", 0));
   config.enable_dmabuf = MapBool(args, "enableDmabuf", true);
 
-  const int64_t view_id = self->next_view_id++;
+  const int64_t view_id = g_next_view_id++;
   auto entry = std::make_unique<ViewEntry>();
-  entry->id = view_id;
   ViewEntry* raw = entry.get();
 
   wnv::CompositorCallbacks callbacks;
@@ -310,23 +263,25 @@ static FlMethodResponse* HandleCreate(WaylandNativeViewPlugin* self, FlValue* ar
     return FL_METHOD_RESPONSE(fl_method_error_response_new(
         "create_failed", "could not register the Flutter texture", nullptr));
   }
-  entry->texture_id = fl_texture_get_id(entry->texture);
   entry->compositor->SetHostActive(WatchHostWindow(self));
 
   g_autoptr(FlValue) result = fl_value_new_map();
   fl_value_set_string_take(result, "viewId", fl_value_new_int(view_id));
-  fl_value_set_string_take(result, "textureId", fl_value_new_int(entry->texture_id));
+  fl_value_set_string_take(result, "textureId",
+                           fl_value_new_int(fl_texture_get_id(entry->texture)));
   fl_value_set_string_take(result, "socketName",
                            fl_value_new_string(entry->compositor->socket_name().c_str()));
   fl_value_set_string_take(result, "socketPath",
                            fl_value_new_string(entry->compositor->socket_path().c_str()));
   fl_value_set_string_take(result, "dmabuf",
                            fl_value_new_bool(entry->compositor->dmabuf_enabled()));
+  LiveViews()[view_id] = raw;
   (*self->views)[view_id] = std::move(entry);
   return FL_METHOD_RESPONSE(fl_method_success_response_new(result));
 }
 
-static void DisposeView(WaylandNativeViewPlugin* self, ViewEntry* entry) {
+static void DisposeView(WaylandNativeViewPlugin* self, int64_t view_id, ViewEntry* entry) {
+  LiveViews().erase(view_id);
   if (entry->texture != nullptr) {
     fl_texture_registrar_unregister_texture(self->texture_registrar, entry->texture);
   }
@@ -351,7 +306,7 @@ static void method_call_cb(FlMethodChannel* channel, FlMethodCall* method_call,
       response = FL_METHOD_RESPONSE(
           fl_method_error_response_new("unknown_view", "no such view", nullptr));
     } else if (strcmp(method, "dispose") == 0) {
-      DisposeView(self, entry);
+      DisposeView(self, view_id, entry);
       self->views->erase(view_id);
       response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
     } else if (strcmp(method, "resize") == 0) {
@@ -360,16 +315,6 @@ static void method_call_cb(FlMethodChannel* channel, FlMethodCall* method_call,
       response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
     } else if (strcmp(method, "setInputEnabled") == 0) {
       entry->compositor->SetInputEnabled(MapBool(args, "enabled", true));
-      response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
-    } else if (strcmp(method, "setFocus") == 0) {
-      std::vector<uint32_t> keys;
-      FlValue* list = MapLookup(args, "keys");
-      if (list != nullptr && fl_value_get_type(list) == FL_VALUE_TYPE_LIST) {
-        for (size_t i = 0; i < fl_value_get_length(list); i++) {
-          keys.push_back(static_cast<uint32_t>(ListInt(list, i)));
-        }
-      }
-      entry->compositor->SetFocus(MapBool(args, "focused", false), keys);
       response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
     } else if (strcmp(method, "closeToplevels") == 0) {
       entry->compositor->CloseToplevels();
@@ -388,58 +333,88 @@ static void method_call_cb(FlMethodChannel* channel, FlMethodCall* method_call,
   }
 }
 
-// ---------------------------------------------------------------------------
-// Input channel (hot path)
-// ---------------------------------------------------------------------------
-
-static void input_message_cb(FlBasicMessageChannel* channel, FlValue* message,
-                             FlBasicMessageChannelResponseHandle* response_handle,
-                             gpointer user_data) {
-  auto* self = WAYLAND_NATIVE_VIEW_PLUGIN(user_data);
-  if (message != nullptr && fl_value_get_type(message) == FL_VALUE_TYPE_LIST &&
-      fl_value_get_length(message) >= 2) {
-    ViewEntry* entry = FindView(self, ListInt(message, 0));
-    if (entry != nullptr) {
-      wnv::Compositor* c = entry->compositor.get();
-      switch (ListInt(message, 1)) {
-        case kInputPointer:
-          c->PointerEvent(static_cast<wnv::PointerPhase>(ListInt(message, 2)),
-                          ListDouble(message, 3), ListDouble(message, 4),
-                          static_cast<uint32_t>(ListInt(message, 5)),
-                          static_cast<uint32_t>(ListInt(message, 6)));
-          break;
-        case kInputScroll:
-          c->ScrollEvent(ListDouble(message, 2), ListDouble(message, 3),
-                         ListDouble(message, 4), ListDouble(message, 5),
-                         static_cast<uint32_t>(ListInt(message, 6)),
-                         static_cast<wnv::ScrollSource>(ListInt(message, 7)),
-                         ListInt(message, 8) != 0);
-          break;
-        case kInputKey:
-          c->KeyEvent(static_cast<uint32_t>(ListInt(message, 2)), ListInt(message, 3) != 0,
-                      static_cast<uint32_t>(ListInt(message, 4)));
-          break;
-        case kInputTouch:
-          c->TouchEvent(static_cast<wnv::TouchPhase>(ListInt(message, 2)),
-                        static_cast<int32_t>(ListInt(message, 3)), ListDouble(message, 4),
-                        ListDouble(message, 5), static_cast<uint32_t>(ListInt(message, 6)));
-          break;
-        default:
-          break;
-      }
-    }
+// dart:ffi input entry points. Dart normally runs on the GTK main thread; calls from another
+// thread are queued in order. Handling a call may synchronously post an event back to Dart.
+template <typename F>
+static void WithView(int64_t view_id, F fn) {
+  auto run = [view_id, fn] {
+    auto it = LiveViews().find(view_id);
+    if (it != LiveViews().end()) fn(it->second);
+  };
+  if (g_main_context_is_owner(g_main_context_default())) {
+    run();
+    return;
   }
-  fl_basic_message_channel_respond(channel, response_handle, nullptr, nullptr);
+  GSource* source = g_idle_source_new();
+  g_source_set_priority(source, G_PRIORITY_DEFAULT);
+  g_source_set_callback(
+      source,
+      [](gpointer task) -> gboolean {
+        (*static_cast<std::function<void()>*>(task))();
+        return G_SOURCE_REMOVE;
+      },
+      new std::function<void()>(std::move(run)),
+      [](gpointer task) { delete static_cast<std::function<void()>*>(task); });
+  g_source_attach(source, nullptr);
+  g_source_unref(source);
 }
 
-// ---------------------------------------------------------------------------
-// GObject boilerplate
-// ---------------------------------------------------------------------------
+extern "C" {
+
+FLUTTER_PLUGIN_EXPORT void wnv_input_pointer(int64_t view_id, int32_t phase, double x,
+                                             double y, int32_t buttons, int64_t time_ms) {
+  WithView(view_id, [=](ViewEntry* e) {
+    e->compositor->PointerEvent(static_cast<wnv::PointerPhase>(phase), x, y,
+                                static_cast<uint32_t>(buttons), static_cast<uint32_t>(time_ms));
+  });
+}
+
+FLUTTER_PLUGIN_EXPORT void wnv_input_scroll(int64_t view_id, double x, double y, double dx,
+                                            double dy, int64_t time_ms, int32_t source,
+                                            bool stop) {
+  WithView(view_id, [=](ViewEntry* e) {
+    e->compositor->ScrollEvent(x, y, dx, dy, static_cast<uint32_t>(time_ms),
+                               static_cast<wnv::ScrollSource>(source), stop);
+  });
+}
+
+FLUTTER_PLUGIN_EXPORT void wnv_input_key(int64_t view_id, int32_t evdev_code, bool pressed,
+                                         int64_t time_ms) {
+  WithView(view_id, [=](ViewEntry* e) {
+    e->compositor->KeyEvent(static_cast<uint32_t>(evdev_code), pressed,
+                            static_cast<uint32_t>(time_ms));
+  });
+}
+
+FLUTTER_PLUGIN_EXPORT void wnv_input_touch(int64_t view_id, int32_t phase, int32_t id, double x,
+                                           double y, int64_t time_ms) {
+  WithView(view_id, [=](ViewEntry* e) {
+    e->compositor->TouchEvent(static_cast<wnv::TouchPhase>(phase), id, x, y,
+                              static_cast<uint32_t>(time_ms));
+  });
+}
+
+// Focus travels with the input events so a key never overtakes the focus change before it.
+FLUTTER_PLUGIN_EXPORT void wnv_input_focus_key(int64_t view_id, int32_t evdev_code) {
+  WithView(view_id, [=](ViewEntry* e) {
+    e->focus_keys.push_back(static_cast<uint32_t>(evdev_code));
+  });
+}
+
+FLUTTER_PLUGIN_EXPORT void wnv_input_focus(int64_t view_id, bool focused) {
+  WithView(view_id, [=](ViewEntry* e) {
+    std::vector<uint32_t> keys;
+    keys.swap(e->focus_keys);
+    e->compositor->SetFocus(focused, keys);
+  });
+}
+
+}  // extern "C"
 
 static void wayland_native_view_plugin_dispose(GObject* object) {
   auto* self = WAYLAND_NATIVE_VIEW_PLUGIN(object);
   if (self->views != nullptr) {
-    for (auto& kv : *self->views) DisposeView(self, kv.second.get());
+    for (auto& kv : *self->views) DisposeView(self, kv.first, kv.second.get());
     delete self->views;
     self->views = nullptr;
   }
@@ -447,7 +422,6 @@ static void wayland_native_view_plugin_dispose(GObject* object) {
   g_clear_object(&self->saved_cursor);
   g_clear_object(&self->applied_cursor);
   g_clear_object(&self->channel);
-  g_clear_object(&self->input_channel);
   g_clear_object(&self->texture_registrar);
   g_clear_object(&self->registrar);
   G_OBJECT_CLASS(wayland_native_view_plugin_parent_class)->dispose(object);
@@ -459,7 +433,6 @@ static void wayland_native_view_plugin_class_init(WaylandNativeViewPluginClass* 
 
 static void wayland_native_view_plugin_init(WaylandNativeViewPlugin* self) {
   self->views = new std::map<int64_t, std::unique_ptr<ViewEntry>>();
-  self->next_view_id = 1;
 }
 
 void wayland_native_view_plugin_register_with_registrar(FlPluginRegistrar* registrar) {
@@ -474,13 +447,6 @@ void wayland_native_view_plugin_register_with_registrar(FlPluginRegistrar* regis
                                           kChannelName, FL_METHOD_CODEC(codec));
   fl_method_channel_set_method_call_handler(plugin->channel, method_call_cb,
                                             g_object_ref(plugin), g_object_unref);
-
-  g_autoptr(FlStandardMessageCodec) message_codec = fl_standard_message_codec_new();
-  plugin->input_channel =
-      fl_basic_message_channel_new(fl_plugin_registrar_get_messenger(registrar),
-                                   kInputChannelName, FL_MESSAGE_CODEC(message_codec));
-  fl_basic_message_channel_set_message_handler(plugin->input_channel, input_message_cb,
-                                               g_object_ref(plugin), g_object_unref);
 
   g_object_unref(plugin);
 }

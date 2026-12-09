@@ -1,7 +1,3 @@
-// The Flutter texture of a WaylandNativeView: an FlTextureGL whose populate
-// callback composites the latest published compositor frame on Flutter's
-// raster thread.
-
 #ifndef WAYLAND_NATIVE_VIEW_WNV_RENDERER_H_
 #define WAYLAND_NATIVE_VIEW_WNV_RENDERER_H_
 

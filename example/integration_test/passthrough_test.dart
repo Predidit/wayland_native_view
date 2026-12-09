@@ -9,7 +9,11 @@
 // Run on a Linux desktop with python3-gobject + WebKit2GTK 4.1 installed:
 //   cd example && flutter test integration_test -d linux
 
+import 'dart:io';
+import 'dart:ui' as ui;
+
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
@@ -165,6 +169,11 @@ void main() {
     await click(const Offset(400, 300), buttons: kSecondaryButton);
     await waitFor(tester, () => state()['right'] == '1', 'the right click');
 
+    for (var i = 0; i < 32; i++) {
+      await moveTo(Offset(400 + i.toDouble(), 300));
+    }
+    await waitFor(tester, () => state()['mouse'] == '431,300', 'hover-only input flush');
+
     // --- Keyboard: focus the <input> and type.
     await click(const Offset(335, 60));
     await settle(tester, 200);
@@ -195,6 +204,207 @@ void main() {
     await tester.pump();
     await click(const Offset(100, 60));
     await waitFor(tester, () => state()['clicks'] == '2', 'a click after re-enabling');
+  });
+
+  testWidgets('opaque coverage, transparency and unmapping preserve the background', (
+    WidgetTester tester,
+  ) async {
+    final boundaryKey = GlobalKey();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SizedBox.expand(
+          child: RepaintBoundary(
+            key: boundaryKey,
+            child: WaylandNativeView(controller: controller),
+          ),
+        ),
+      ),
+    );
+    final commands = File('${assets.dir.path}/render-command');
+    final script = File('${assets.dir.path}/render-client.py');
+    await script.writeAsString(r'''
+import sys
+import cairo
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+gi.require_version('WebKit2', '4.1')
+from gi.repository import Gdk, GLib, Gtk, WebKit2
+
+windows = []
+views = []
+opaque = [True, True]
+def region(index):
+    win = windows[index]
+    if win.get_window():
+        w, h = win.get_size()
+        win.get_window().set_opaque_region(
+            cairo.Region(cairo.RectangleInt(0, 0, w, h)) if opaque[index] else None)
+def load(index, color, title):
+    views[index].load_html('<title>' + title + '</title><style>html,body{margin:0;'
+        'width:100%;height:100%}body{background:' + color + '}</style>', 'file:///')
+def window(index, color, title):
+    win = Gtk.Window()
+    win.set_visual(win.get_screen().get_rgba_visual())
+    win.set_app_paintable(True)
+    css = Gtk.CssProvider()
+    css.load_from_data(b'window { background-color: transparent; }')
+    win.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    view = WebKit2.WebView()
+    view.set_background_color(Gdk.RGBA(0, 0, 0, 0))
+    view.connect('notify::title', lambda v, _: win.set_title(v.get_title() or 'loading'))
+    win.add(view)
+    windows.append(win)
+    views.append(view)
+    win.connect('size-allocate', lambda *_: region(index))
+    view.connect('load-changed', lambda *_: region(index))
+    load(index, color, title)
+    win.show_all()
+window(0, '#ff0000', 'background-ready')
+last = ''
+def command():
+    global last
+    try:
+        with open(sys.argv[1]) as f:
+            current = f.read().strip()
+    except FileNotFoundError:
+        return True
+    if current == last:
+        return True
+    last = current
+    if current == 'cover':
+        window(1, '#00ff00', 'cover-ready')
+    elif current == 'background':
+        load(0, '#0000ff', 'background-blue')
+    elif current == 'transparent':
+        opaque[1] = False
+        region(1)
+        load(1, 'rgba(255,0,0,0.5)', 'transparent-ready')
+    elif current == 'unmap':
+        windows[1].destroy()
+    elif current in ('patch-top', 'patch-bottom'):
+        top = current == 'patch-top'
+        position = '5%' if top else '85%'
+        color = '#ffff00' if top else '#00ffff'
+        views[0].evaluate_javascript("var block = document.createElement('div');"
+            "block.id='" + current + "';block.style='position:fixed;left:" + position +
+            ";top:" + position + ";width:10%;height:10%;background:" + color +
+            "';document.body.append(block);document.title='" + current + "';",
+            -1, None, None, None, None, None)
+    elif current == 'erase-top':
+        views[0].evaluate_javascript("document.getElementById('patch-top').remove();"
+            "document.title='erase-top';", -1, None, None, None, None, None)
+    return True
+GLib.timeout_add(20, command)
+Gtk.main()
+''');
+    await controller.launch('python3', <String>[script.path, commands.path]);
+
+    bool hasTitle(String value) => controller.toplevels.any((t) => t.title == value);
+
+    /// Describes the first sampled pixel of [image] that differs from the expectation.
+    Future<String?> mismatch(
+      String label,
+      ui.Image image,
+      List<int> expected,
+      List<int>? topLeft,
+      List<int>? bottomRight,
+    ) async {
+      final pixels = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+      for (final point in <Offset>[
+        const Offset(0.1, 0.1),
+        const Offset(0.5, 0.5),
+        const Offset(0.9, 0.9),
+      ]) {
+        final offset =
+            ((image.height * point.dy).floor() * image.width + (image.width * point.dx).floor()) *
+            4;
+        final color = point.dx < 0.2
+            ? topLeft ?? expected
+            : point.dx > 0.8
+            ? bottomRight ?? expected
+            : expected;
+        for (var channel = 0; channel < 4; channel++) {
+          final value = pixels.getUint8(offset + channel);
+          if ((value - color[channel]).abs() > 2) {
+            return '$label at $point, channel $channel: $value, expected ${color[channel]}';
+          }
+        }
+      }
+      return null;
+    }
+
+    Future<void> checkColor(
+      String name,
+      List<int> expected, {
+      List<int>? topLeft,
+      List<int>? bottomRight,
+    }) async {
+      await settle(tester, 500);
+      final capture = File('${assets.dir.path}/$name.png');
+      await controller.debugCaptureFrame(capture.path);
+      Uint8List? png;
+      await waitFor(tester, () {
+        if (!capture.existsSync()) return false;
+        png = capture.readAsBytesSync();
+        if (png!.length < 12) return false;
+        // Capture is asynchronous; wait for the PNG's final IEND chunk.
+        final data = ByteData.sublistView(png!);
+        return data.getUint32(png!.length - 8) == 0x49454e44 &&
+            data.getUint32(png!.length - 4) == 0xae426082;
+      }, '$name capture');
+      final codec = await ui.instantiateImageCodec(png!);
+      final frame = await codec.getNextFrame();
+      expect(await mismatch('$name capture', frame.image, expected, topLeft, bottomRight), isNull);
+      frame.image.dispose();
+      codec.dispose();
+      // What Flutter itself samples through the EGLImage hand-off; it may take a frame or two.
+      final boundary = boundaryKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+      String? flutterMismatch;
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      do {
+        await tester.pump(const Duration(milliseconds: 50));
+        final composited = await boundary.toImage();
+        flutterMismatch = await mismatch(
+          '$name in Flutter',
+          composited,
+          expected,
+          topLeft,
+          bottomRight,
+        );
+        composited.dispose();
+      } while (flutterMismatch != null && DateTime.now().isBefore(deadline));
+      expect(flutterMismatch, isNull);
+    }
+
+    await waitFor(tester, () => hasTitle('background-ready'), 'background');
+    await checkColor('background', <int>[255, 0, 0, 255]);
+    await commands.writeAsString('cover');
+    await waitFor(tester, () => hasTitle('cover-ready'), 'opaque cover');
+    await checkColor('covered', <int>[0, 255, 0, 255]);
+    await commands.writeAsString('background');
+    await waitFor(tester, () => hasTitle('background-blue'), 'covered background update');
+    await checkColor('still-covered', <int>[0, 255, 0, 255]);
+    await commands.writeAsString('transparent');
+    await waitFor(tester, () => hasTitle('transparent-ready'), 'transparent cover');
+    await checkColor('transparent', <int>[128, 0, 127, 255]);
+    await commands.writeAsString('unmap');
+    await waitFor(tester, () => controller.toplevels.length == 1, 'cover to unmap');
+    await checkColor('unmapped', <int>[0, 0, 255, 255]);
+    await commands.writeAsString('patch-top');
+    await waitFor(tester, () => hasTitle('patch-top'), 'top-left patch');
+    await checkColor('patch-top', <int>[0, 0, 255, 255], topLeft: <int>[255, 255, 0, 255]);
+    await commands.writeAsString('patch-bottom');
+    await waitFor(tester, () => hasTitle('patch-bottom'), 'bottom-right patch');
+    await checkColor(
+      'patch-bottom',
+      <int>[0, 0, 255, 255],
+      topLeft: <int>[255, 255, 0, 255],
+      bottomRight: <int>[0, 255, 255, 255],
+    );
+    await commands.writeAsString('erase-top');
+    await waitFor(tester, () => hasTitle('erase-top'), 'top-left patch removal');
+    await checkColor('erase-top', <int>[0, 0, 255, 255], bottomRight: <int>[0, 255, 255, 255]);
   });
 
   testWidgets('the client follows the view size', (WidgetTester tester) async {

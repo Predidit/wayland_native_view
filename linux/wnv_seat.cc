@@ -1,7 +1,3 @@
-// wl_seat: pointer, keyboard and touch. Input arrives from Flutter widgets
-// (via the plugin) in view-local logical coordinates and is routed to the
-// client surface under the pointer / with keyboard focus.
-
 #include <linux/input-event-codes.h>
 #include <unistd.h>
 
@@ -31,10 +27,6 @@ uint32_t FlutterBitToLinuxButton(uint32_t bit) {
 
 void ResourceUnlink(wl_resource* r) { wl_list_remove(wl_resource_get_link(r)); }
 
-// ---------------------------------------------------------------------------
-// wl_pointer
-// ---------------------------------------------------------------------------
-
 void PointerSetCursor(wl_client* client, wl_resource* r, uint32_t,
                       wl_resource* surface_res, int32_t hx, int32_t hy) {
   auto* comp = static_cast<CompositorImpl*>(wl_resource_get_user_data(r));
@@ -47,8 +39,7 @@ void PointerSetCursor(wl_client* client, wl_resource* r, uint32_t,
       return;
     }
     s->role = SurfaceRole::kCursor;
-    // Cursor surfaces are on our single output too; toolkits (GTK3) pick the
-    // cursor image scale from the outputs the cursor surface has entered.
+    // GTK3 chooses cursor scale from the surface's entered outputs.
     comp->SendSurfaceEnter(s);
   }
   comp->cursor_surface = s;
@@ -61,19 +52,11 @@ void PointerRelease(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 
 const struct wl_pointer_interface kPointerImpl = {PointerSetCursor, PointerRelease};
 
-// ---------------------------------------------------------------------------
-// wl_keyboard / wl_touch
-// ---------------------------------------------------------------------------
-
 void KeyboardRelease(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 const struct wl_keyboard_interface kKeyboardImpl = {KeyboardRelease};
 
 void TouchRelease(wl_client*, wl_resource* r) { wl_resource_destroy(r); }
 const struct wl_touch_interface kTouchImpl = {TouchRelease};
-
-// ---------------------------------------------------------------------------
-// wl_seat
-// ---------------------------------------------------------------------------
 
 void SeatGetPointer(wl_client* client, wl_resource* r, uint32_t id) {
   auto* comp = static_cast<CompositorImpl*>(wl_resource_get_user_data(r));
@@ -166,10 +149,6 @@ void SeatBind(wl_client* client, void* data, uint32_t version, uint32_t id) {
 
 }  // namespace
 
-// ===========================================================================
-// Setup
-// ===========================================================================
-
 bool CompositorImpl::InitSeat(std::string* error) {
   xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
   if (xkb_ctx == nullptr) {
@@ -212,10 +191,6 @@ bool CompositorImpl::InitSeat(std::string* error) {
   }
   return true;
 }
-
-// ===========================================================================
-// Pointer
-// ===========================================================================
 
 void CompositorImpl::SendPointerFrame(wl_client* client) {
   wl_resource* r;
@@ -328,7 +303,7 @@ void CompositorImpl::HandleButton(uint32_t bit, bool pressed, uint32_t time_ms) 
   if (pressed) {
     if (AnyGrabbingPopup() && !IsInGrabChain(pointer_focus)) {
       // A click outside an open menu closes it and is not delivered.
-      DismissPopups(nullptr);
+      DismissPopups();
       swallowed_buttons |= bit;
       UpdatePointerFocus(time_ms, true);
       return;
@@ -339,7 +314,6 @@ void CompositorImpl::HandleButton(uint32_t bit, bool pressed, uint32_t time_ms) 
     }
     if (pressed_buttons.empty()) implicit_grab = pointer_focus;
     pressed_buttons.push_back(button);
-    // Click to activate (and raise) a window.
     XdgSurface* top = ToplevelOf(pointer_focus);
     if (top != nullptr && top != active_toplevel) {
       active_toplevel = top;
@@ -362,6 +336,8 @@ void CompositorImpl::HandleButton(uint32_t bit, bool pressed, uint32_t time_ms) 
 void CompositorImpl::PointerEvent(PointerPhase phase, double x, double y,
                                   uint32_t buttons, uint32_t time_ms) {
   if (!input_enabled) return;
+  // Moves can also carry button transitions, which still need an immediate flush.
+  const bool flush = phase != PointerPhase::kMove || buttons != flutter_buttons;
   switch (phase) {
     case PointerPhase::kLeave:
       pointer_inside = false;
@@ -372,8 +348,7 @@ void CompositorImpl::PointerEvent(PointerPhase phase, double x, double y,
       }
       break;
     case PointerPhase::kCancel: {
-      std::vector<uint32_t> held = pressed_buttons;
-      for (uint32_t b : held) SendButton(b, false, time_ms);
+      for (uint32_t b : pressed_buttons) SendButton(b, false, time_ms);
       pressed_buttons.clear();
       implicit_grab = nullptr;
       flutter_buttons = 0;
@@ -401,7 +376,8 @@ void CompositorImpl::PointerEvent(PointerPhase phase, double x, double y,
       break;
     }
   }
-  wl_display_flush_clients(display);
+  // WaylandSource flushes plain motion before the next main-loop poll.
+  if (flush) wl_display_flush_clients(display);
 }
 
 void CompositorImpl::ScrollEvent(double x, double y, double dx, double dy,
@@ -457,7 +433,7 @@ void CompositorImpl::ScrollEvent(double x, double y, double dx, double dy,
     }
     if (version >= WL_POINTER_FRAME_SINCE_VERSION) wl_pointer_send_frame(r);
   }
-  wl_display_flush_clients(display);
+  // WaylandSource flushes scrolling before the next main-loop poll.
 }
 
 void CompositorImpl::UpdateCursor() {
@@ -467,7 +443,13 @@ void CompositorImpl::UpdateCursor() {
     img.kind = CursorImage::Kind::kHidden;
   } else if (cursor_surface->shm) {
     ShmContent* c = cursor_surface->shm.get();
-    std::lock_guard<std::mutex> lock(c->mu);
+    std::shared_ptr<const ShmUpload> image;
+    {
+      std::lock_guard<std::mutex> lock(c->mu);
+      // Retain CopyShmBuffer's full cursor/pre-role patch without a second CPU copy.
+      if (!c->pending.empty() && c->pending.back()->full) image = c->pending.back();
+    }
+    if (!image || image->pixels.empty()) return;
     const int logical_w = cursor_surface->width();
     const int logical_h = cursor_surface->height();
     if (c->width <= 0 || c->height <= 0 || logical_w <= 0 || logical_h <= 0) return;
@@ -481,10 +463,7 @@ void CompositorImpl::UpdateCursor() {
       src_w = cursor_surface->source_w * buffer_scale;
       src_h = cursor_surface->source_h * buffer_scale;
     }
-    // GDK cursors only take integer scales. Keep an integer image scale
-    // (buffer scale, or a viewport destination such as mpv's), and resample
-    // any other ratio (GTK 4 shows a 32 px cursor at 42 logical px) at the
-    // output scale.
+    // GDK requires integer cursor scales; resample fractional ratios at output scale.
     const double ratio = src_w / logical_w;
     const long whole = std::lround(ratio);
     const int scale = whole >= 1 && std::fabs(ratio - whole) < 0.01
@@ -498,12 +477,12 @@ void CompositorImpl::UpdateCursor() {
     img.hotspot_y = cursor_hotspot_y;
     img.pixels.resize(static_cast<size_t>(img.width) * img.height * 4);
 
-    // Crop, scale and convert to premultiplied ARGB32 in one composite.
     const pixman_format_code_t format =
         c->swizzle ? (c->opaque ? PIXMAN_x8r8g8b8 : PIXMAN_a8r8g8b8)
                    : (c->opaque ? PIXMAN_x8b8g8r8 : PIXMAN_a8b8g8r8);
     pixman_image_t* src = pixman_image_create_bits(
-        format, c->width, c->height, reinterpret_cast<uint32_t*>(c->pixels.data()),
+        format, c->width, c->height,
+        reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(image->pixels.data())),
         c->width * 4);
     pixman_image_t* dst = pixman_image_create_bits(
         PIXMAN_a8r8g8b8, img.width, img.height,
@@ -527,10 +506,6 @@ void CompositorImpl::UpdateCursor() {
   cursor_overridden = true;
 }
 
-// ===========================================================================
-// Touch
-// ===========================================================================
-
 void CompositorImpl::TouchEvent(TouchPhase phase, int32_t id, double x, double y,
                                 uint32_t time_ms) {
   if (!input_enabled) return;
@@ -549,7 +524,7 @@ void CompositorImpl::TouchEvent(TouchPhase phase, int32_t id, double x, double y
       double sx, sy;
       Surface* s = SurfaceAt(x, y, &sx, &sy);
       if (AnyGrabbingPopup() && !IsInGrabChain(s)) {
-        DismissPopups(nullptr);
+        DismissPopups();
         break;
       }
       if (s == nullptr || find(id) != touch_points.end()) break;
@@ -608,12 +583,9 @@ void CompositorImpl::TouchEvent(TouchPhase phase, int32_t id, double x, double y
       break;
     }
   }
-  wl_display_flush_clients(display);
+  // WaylandSource flushes touch motion before the next main-loop poll.
+  if (phase != TouchPhase::kMove) wl_display_flush_clients(display);
 }
-
-// ===========================================================================
-// Keyboard
-// ===========================================================================
 
 void CompositorImpl::SendModifiers(Surface* target) {
   if (target == nullptr) return;
@@ -746,7 +718,6 @@ void CompositorImpl::KeyEvent(uint32_t key, bool pressed, uint32_t time_ms) {
 }
 
 void CompositorImpl::ResetKeyState(const std::vector<uint32_t>& held) {
-  // Rebuild the XKB state from the keys that are physically held.
   xkb_state_unref(xkb);
   xkb = xkb_state_new(keymap);
   pressed_keys.clear();
@@ -772,24 +743,17 @@ void CompositorImpl::SetHostActive(bool active) {
   if (active == host_active) return;
   host_active = active;
   if (!active) {
-    // Like any desktop compositor: a window that loses activation loses its
-    // open menus, and keys released while we cannot see them must not stay
-    // "held" for the client.
-    DismissPopups(nullptr);
+    // Close inactive menus and clear keys whose releases we can no longer observe.
+    DismissPopups();
     ResetKeyState({});
   }
   UpdateKeyboardFocus();
   wl_display_flush_clients(display);
 }
 
-// ===========================================================================
-// Passthrough switch / bookkeeping
-// ===========================================================================
-
 void CompositorImpl::ClearInputState() {
   const uint32_t now = NowMs();
-  std::vector<uint32_t> held = pressed_buttons;
-  for (uint32_t b : held) SendButton(b, false, now);
+  for (uint32_t b : pressed_buttons) SendButton(b, false, now);
   pressed_buttons.clear();
   implicit_grab = nullptr;
   flutter_buttons = 0;
