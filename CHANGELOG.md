@@ -1,3 +1,13 @@
+## 0.0.5
+
+* Add `wp_cursor_shape_v1`. Clients that name their cursor (GTK 4, GTK 3,
+  mpv and other current toolkits) get the host's cursor theme at the host's
+  cursor size, so the cursor looks the same inside and outside the view.
+* Fix the cursor of GTK 4 apps such as GNOME Maps being shown nearly twice
+  as large inside the view. Without cursor shapes, GTK 4 draws its built-in
+  32 px cursors at 32 × 32 / cursor-size logical pixels (42 px instead of
+  24 px).
+
 ## 0.0.4
 
 * Composition moved off Flutter's raster thread to a dedicated render thread
