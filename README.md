@@ -88,7 +88,9 @@ other widget.
   * Keyboard: xkb keymap, modifiers, layout configurable. The client handles
     key repeat.
   * Client cursors (`wl_pointer.set_cursor`) are applied to the Flutter window,
-    HiDPI-aware.
+    HiDPI-aware. Cursor shapes (`wp_cursor_shape_v1`, which GTK 4 and other
+    current toolkits prefer) are drawn from the host's cursor theme at the
+    host's cursor size, so they match the cursor outside the view.
   * Popup grabs: a click outside a menu dismisses it.
   * Activation follows the desktop. A client is activated (`ACTIVATED`
     state, keyboard focus) only while the view has Flutter focus and the host
@@ -123,8 +125,9 @@ libxkbcommon-dev libpixman-1-dev libepoxy-dev libegl-dev libgtk-3-dev
 ```
 
 The protocol XMLs (`xdg-shell`, `linux-dmabuf-v1`, `viewporter`,
-`xdg-decoration`, KDE `server-decoration`) are vendored in
-`linux/protocols/`. `wayland-protocols` is not needed.
+`cursor-shape-v1`, `tablet-unstable-v2`, `xdg-decoration`, KDE
+`server-decoration`) are vendored in `linux/protocols/`. `wayland-protocols`
+is not needed.
 
 * Flutter must use its OpenGL renderer, which is the default on Linux.
   `FLUTTER_LINUX_RENDERER=software` is not supported, because frames are
@@ -286,6 +289,7 @@ changes.
 | `linux/wnv_xdg_shell.cc` | Toplevels, popups, positioners, decorations. |
 | `linux/wnv_seat.cc` | Pointer, keyboard, touch, cursors, focus. |
 | `linux/wnv_viewporter.cc` | `wp_viewporter`. |
+| `linux/wnv_cursor_shape.cc` | `wp_cursor_shape_manager_v1`. |
 | `linux/wnv_data_device.cc` | Clipboard inside the nested session. |
 | `linux/wnv_dmabuf.h` / `.cc` | linux-dmabuf protocol and EGL import. |
 | `linux/wnv_renderer.h` / `.cc` | `FlTextureGL`, render thread and output hand-off. |
@@ -311,5 +315,7 @@ distributed under their own licenses as stated in each file:
 | `xdg-shell.xml` | wayland-protocols | MIT (Expat) |
 | `linux-dmabuf-v1.xml` | wayland-protocols | MIT (Expat) |
 | `viewporter.xml` | wayland-protocols | MIT (Expat) |
+| `cursor-shape-v1.xml` | wayland-protocols | MIT (Expat) |
+| `tablet-unstable-v2.xml` | wayland-protocols | MIT (Expat) |
 | `xdg-decoration-unstable-v1.xml` | wayland-protocols | MIT (Expat) |
 | `server-decoration.xml` | KDE plasma-wayland-protocols | LGPL-2.1-or-later |

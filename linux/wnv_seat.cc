@@ -43,6 +43,7 @@ void PointerSetCursor(wl_client* client, wl_resource* r, uint32_t,
     comp->SendSurfaceEnter(s);
   }
   comp->cursor_surface = s;
+  comp->cursor_shape = nullptr;
   comp->cursor_hotspot_x = hx;
   comp->cursor_hotspot_y = hy;
   comp->UpdateCursor();
@@ -219,6 +220,7 @@ void CompositorImpl::SetPointerFocus(Surface* s, double sx, double sy) {
   if (old == nullptr || s == nullptr || old->client != s->client) {
     // The new client has to set its own cursor.
     cursor_surface = nullptr;
+    cursor_shape = nullptr;
   }
   if (s != nullptr) {
     const uint32_t serial = wl_display_next_serial(display);
@@ -439,7 +441,10 @@ void CompositorImpl::ScrollEvent(double x, double y, double dx, double dy,
 void CompositorImpl::UpdateCursor() {
   if (!callbacks.cursor || pointer_focus == nullptr) return;
   CursorImage img;
-  if (cursor_surface == nullptr) {
+  if (cursor_shape != nullptr) {
+    img.kind = CursorImage::Kind::kNamed;
+    img.name = cursor_shape;
+  } else if (cursor_surface == nullptr) {
     img.kind = CursorImage::Kind::kHidden;
   } else if (cursor_surface->shm) {
     ShmContent* c = cursor_surface->shm.get();

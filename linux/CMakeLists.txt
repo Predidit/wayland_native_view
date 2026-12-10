@@ -35,6 +35,9 @@ set(WNV_PROTOCOLS
   xdg-decoration-unstable-v1
   server-decoration
   viewporter
+  cursor-shape-v1
+  # Only for the zwp_tablet_tool_v2 interface that cursor-shape-v1 refers to.
+  tablet-unstable-v2
 )
 set(WNV_PROTOCOL_SOURCES "")
 foreach(proto ${WNV_PROTOCOLS})
@@ -60,6 +63,7 @@ list(APPEND PLUGIN_SOURCES
   "wnv_dmabuf.cc"
   "wnv_renderer.cc"
   "wnv_viewporter.cc"
+  "wnv_cursor_shape.cc"
   ${WNV_PROTOCOL_SOURCES}
 )
 

@@ -45,8 +45,9 @@ struct CompositorEvent {
 };
 
 struct CursorImage {
-  enum class Kind { kDefault, kHidden, kImage };
-  Kind kind = Kind::kDefault;
+  enum class Kind { kHidden, kImage, kNamed };
+  Kind kind = Kind::kHidden;
+  std::string name;  // kNamed: CSS name, drawn from the host's theme at the host's size
   int32_t width = 0, height = 0;  // image pixels
   int32_t hotspot_x = 0, hotspot_y = 0;  // logical surface coordinates
   int32_t scale = 1;  // GDK requires integer pixels per logical pixel

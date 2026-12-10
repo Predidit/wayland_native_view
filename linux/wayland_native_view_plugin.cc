@@ -159,8 +159,9 @@ static void ApplyClientCursor(WaylandNativeViewPlugin* self, const wnv::CursorIm
     case wnv::CursorImage::Kind::kHidden:
       cursor = gdk_cursor_new_for_display(display, GDK_BLANK_CURSOR);
       break;
-    case wnv::CursorImage::Kind::kDefault:
-      cursor = gdk_cursor_new_from_name(display, "default");
+    case wnv::CursorImage::Kind::kNamed:
+      cursor = gdk_cursor_new_from_name(display, img->name.c_str());
+      if (cursor == nullptr) cursor = gdk_cursor_new_from_name(display, "default");
       break;
     case wnv::CursorImage::Kind::kImage: {
       cairo_surface_t* surface =
@@ -180,9 +181,9 @@ static void ApplyClientCursor(WaylandNativeViewPlugin* self, const wnv::CursorIm
     }
   }
   if (g_getenv("WNV_DEBUG") != nullptr) {
-    g_message("[wayland_native_view] client cursor: kind=%d %dx%d@%d hotspot=%d,%d",
-              static_cast<int>(img->kind), img->width, img->height, img->scale,
-              img->hotspot_x, img->hotspot_y);
+    g_message("[wayland_native_view] client cursor: kind=%d name=%s %dx%d@%d hotspot=%d,%d",
+              static_cast<int>(img->kind), img->name.c_str(), img->width, img->height,
+              img->scale, img->hotspot_x, img->hotspot_y);
   }
   gdk_window_set_cursor(window, cursor);
   g_clear_object(&self->applied_cursor);

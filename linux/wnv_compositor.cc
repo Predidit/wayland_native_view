@@ -851,6 +851,10 @@ bool CompositorImpl::Init(std::string* error) {
     *error = "failed to create wp_viewporter";
     return false;
   }
+  if (!InitCursorShape(this)) {
+    *error = "failed to create wp_cursor_shape_manager_v1";
+    return false;
+  }
   InitDecorations();
   if (config.enable_dmabuf) InitDmabuf();
 

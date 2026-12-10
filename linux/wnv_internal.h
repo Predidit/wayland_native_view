@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "cursor-shape-v1-server-protocol.h"
 #include "linux-dmabuf-v1-server-protocol.h"
 #include "server-decoration-server-protocol.h"
 #include "viewporter-server-protocol.h"
@@ -338,6 +339,7 @@ class CompositorImpl {
   Surface* implicit_grab = nullptr;
   Surface* cursor_surface = nullptr;
   int32_t cursor_hotspot_x = 0, cursor_hotspot_y = 0;
+  const char* cursor_shape = nullptr;  // CSS cursor name; replaces cursor_surface
   bool cursor_overridden = false;
 
   Surface* keyboard_focus = nullptr;
@@ -397,6 +399,7 @@ uint32_t NowMs();
 Surface* SurfaceFromResource(wl_resource* r);
 DmabufBuffer* DmabufBufferFromResource(wl_resource* r);
 bool InitXdgShell(CompositorImpl* comp);
+bool InitCursorShape(CompositorImpl* comp);
 bool ValidateViewport(Surface* s);
 int CreateSealedMemfd(const char* name, const void* data, size_t size);
 
