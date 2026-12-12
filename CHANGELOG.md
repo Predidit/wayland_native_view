@@ -1,3 +1,15 @@
+## 0.0.6
+
+* Grant `xdg_toplevel.set_fullscreen` to application windows: they are
+  configured fullscreen at the view's size instead of being ignored, which
+  left WebKit and video players waiting for a state change that never came.
+  `WaylandToplevel.fullscreen` and a `WaylandToplevelChanged` event report it.
+* Bridge text between the nested clipboard and the host's
+  (`create(shareClipboard: true)`, the default).
+* `clientEnvironment()` selects the input method's D-Bus module (fcitx, or
+  ibus through its portal) when the host leaves it to the toolkit, so CJK
+  input methods work inside the view on GNOME's default setup.
+
 ## 0.0.5
 
 * Add `wp_cursor_shape_v1`. Clients that name their cursor (GTK 4, GTK 3,
