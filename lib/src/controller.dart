@@ -52,6 +52,7 @@ class WaylandToplevel {
     required this.title,
     required this.appId,
     required this.size,
+    this.fullscreen = false,
   });
 
   final int id;
@@ -62,11 +63,17 @@ class WaylandToplevel {
   /// Window geometry size in logical pixels.
   final Size size;
 
+  /// Whether the window is fullscreen: [WaylandWindowMode.fullscreen], or the client asked for it
+  /// (a video player's fullscreen button, the HTML fullscreen API). The request is granted at the
+  /// view's size; make the view larger to give the client the whole screen.
+  final bool fullscreen;
+
   // Size.toString() is stripped in release builds, so format it by hand.
   @override
   String toString() =>
       'WaylandToplevel(id: $id, pid: $pid, title: "$title", '
-      'appId: "$appId", size: ${size.width.round()}x${size.height.round()})';
+      'appId: "$appId", size: ${size.width.round()}x${size.height.round()}, '
+      'fullscreen: $fullscreen)';
 }
 
 /// A client or window change reported by the compositor.
@@ -117,6 +124,7 @@ class WaylandNativeViewController {
     required this.socketName,
     required this.socketPath,
     required this.dmabufEnabled,
+    required this.inputMethodEnvironment,
     required bool inputPassthrough,
   }) : _inputPassthrough = inputPassthrough,
        _inputPassthroughNotifier = ValueNotifier<bool>(inputPassthrough);
@@ -127,6 +135,10 @@ class WaylandNativeViewController {
   static bool _handlerInstalled = false;
 
   /// Uses an automatic socket name and falls back to SHM when DMA-BUF is unavailable.
+  ///
+  /// With [shareClipboard], text copied in a client is put on the host clipboard, and the host
+  /// clipboard's text is offered to clients, so copy and paste work between the embedded app and
+  /// the rest of the desktop.
   static Future<WaylandNativeViewController> create({
     WaylandWindowMode windowMode = WaylandWindowMode.maximized,
     WaylandKeyboardConfig keyboard = const WaylandKeyboardConfig(),
@@ -134,6 +146,7 @@ class WaylandNativeViewController {
     Color background = const Color(0x00000000),
     bool inputPassthrough = true,
     bool enableDmabuf = true,
+    bool shareClipboard = true,
   }) async {
     if (!Platform.isLinux) {
       throw UnsupportedError('wayland_native_view only supports Linux');
@@ -153,6 +166,7 @@ class WaylandNativeViewController {
         'repeatDelay': keyboard.repeatDelay,
         'background': background.toARGB32(),
         'enableDmabuf': enableDmabuf,
+        'shareClipboard': shareClipboard,
       },
     );
     if (result == null) {
@@ -164,6 +178,10 @@ class WaylandNativeViewController {
       socketName: result['socketName']! as String,
       socketPath: result['socketPath']! as String,
       dmabufEnabled: result['dmabuf'] as bool? ?? false,
+      inputMethodEnvironment: Map<String, String>.unmodifiable(
+        (result['inputMethodEnvironment'] as Map<Object?, Object?>? ?? const <Object?, Object?>{})
+            .map((Object? k, Object? v) => MapEntry<String, String>(k! as String, v! as String)),
+      ),
       inputPassthrough: inputPassthrough,
     );
     _controllers[controller.viewId] = controller;
@@ -189,6 +207,14 @@ class WaylandNativeViewController {
 
   /// Whether zwp_linux_dmabuf_v1 is offered to clients.
   final bool dmabufEnabled;
+
+  /// Input method variables that [clientEnvironment] adds.
+  ///
+  /// Clients cannot reach the desktop's input method through its text-input protocol, so they
+  /// must use the framework's D-Bus interface. When the host leaves `GTK_IM_MODULE` or
+  /// `QT_IM_MODULE` to the toolkit, this names the running framework's module (`fcitx`, or `ibus`
+  /// through its portal). Empty when the host already chose a module or none is running.
+  final Map<String, String> inputMethodEnvironment;
 
   bool _disposed = false;
   bool get isDisposed => _disposed;
@@ -230,7 +256,8 @@ class WaylandNativeViewController {
     });
   }
 
-  /// Copies the host environment, forces Wayland, then applies [overrides].
+  /// Copies the host environment, forces Wayland, adds [inputMethodEnvironment], then applies
+  /// [overrides].
   Map<String, String> clientEnvironment([Map<String, String>? overrides]) {
     final env = Map<String, String>.of(Platform.environment)
       ..remove('DISPLAY')
@@ -242,7 +269,8 @@ class WaylandNativeViewController {
       ..['SDL_VIDEODRIVER'] = 'wayland'
       ..['CLUTTER_BACKEND'] = 'wayland'
       ..['MOZ_ENABLE_WAYLAND'] = '1'
-      ..['ELECTRON_OZONE_PLATFORM_HINT'] = 'wayland';
+      ..['ELECTRON_OZONE_PLATFORM_HINT'] = 'wayland'
+      ..addAll(inputMethodEnvironment);
     if (overrides != null) env.addAll(overrides);
     return env;
   }
@@ -389,6 +417,7 @@ class WaylandNativeViewController {
       title: args['title'] as String? ?? '',
       appId: args['appId'] as String? ?? '',
       size: Size((args['width'] as int? ?? 0).toDouble(), (args['height'] as int? ?? 0).toDouble()),
+      fullscreen: args['fullscreen'] as bool? ?? false,
     );
     WaylandViewEvent? event;
     switch (type) {
@@ -407,6 +436,7 @@ class WaylandNativeViewController {
       case 'toplevelTitle':
       case 'toplevelAppId':
       case 'toplevelSize':
+      case 'toplevelFullscreen':
         final t = top();
         if (_toplevels.containsKey(t.id)) _toplevels[t.id] = t;
         event = WaylandToplevelChanged(t);

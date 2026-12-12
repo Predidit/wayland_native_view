@@ -32,12 +32,13 @@ scanner = subprocess.run(
 with tempfile.TemporaryDirectory(prefix='wnv-native-tests-') as temporary:
     os.chmod(temporary, 0o700)
     test_env = dict(os.environ, XDG_RUNTIME_DIR=temporary)
-    subprocess.run([scanner, 'client-header',
-                    str(root / 'linux/protocols/cursor-shape-v1.xml'),
-                    str(Path(temporary) / 'cursor-shape-v1-client-protocol.h')], check=True)
+    for protocol in ['cursor-shape-v1', 'xdg-shell']:
+        subprocess.run([scanner, 'client-header',
+                        str(root / f'linux/protocols/{protocol}.xml'),
+                        str(Path(temporary) / f'{protocol}-client-protocol.h')], check=True)
     common.append(f'-I{temporary}')
-    for name in ['cursor_shape_test', 'opaque_state_test', 'render_test', 'shm_test',
-                 'staging_pool_test']:
+    for name in ['cursor_shape_test', 'opaque_state_test', 'render_test',
+                 'selection_fullscreen_test', 'shm_test', 'staging_pool_test']:
         selected = [str(obj) for obj in objects
                     if name != 'staging_pool_test'
                     and (name != 'render_test' or obj.name != 'wnv_renderer.cc.o')]

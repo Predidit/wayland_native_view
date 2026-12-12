@@ -34,6 +34,7 @@ struct CompositorEvent {
     kToplevelTitle,
     kToplevelAppId,
     kToplevelSize,
+    kToplevelFullscreen,
   };
   Type type;
   int64_t pid = 0;
@@ -42,6 +43,8 @@ struct CompositorEvent {
   std::string app_id;
   int32_t width = 0;
   int32_t height = 0;
+  // Whether the toplevel is configured fullscreen, by the window mode or on its own request.
+  bool fullscreen = false;
 };
 
 struct CursorImage {
@@ -59,7 +62,16 @@ struct CompositorCallbacks {
   std::function<void()> frame_available;
   std::function<void(const CompositorEvent&)> event;
   std::function<void(const CursorImage*)> cursor;  // nullptr restores Flutter's cursor
+  // A client set the nested selection (its MIME types) or cleared it (empty). Selections set
+  // through Compositor::SetHostSelection are not reported.
+  std::function<void(const std::vector<std::string>& mime_types)> selection;
 };
+
+// Receives the nested selection read by Compositor::ReadSelection; |ok| is false when there was
+// nothing to read in that type, or the client did not deliver it in time.
+using SelectionReadCallback = std::function<void(bool ok, std::string data)>;
+// Writes the host selection in |mime_type| to |fd|, which it owns and must close when done.
+using SelectionSendCallback = std::function<void(const std::string& mime_type, int fd)>;
 
 enum class PointerPhase { kMove = 0, kDown = 1, kUp = 2, kLeave = 3, kCancel = 4 };
 enum class ScrollSource { kWheel = 0, kFinger = 1, kContinuous = 2 };
@@ -96,6 +108,16 @@ class Compositor {
   void SetHostActive(bool active);
   void CloseToplevels();
   void RequestCapture(const std::string& path);
+
+  // Reads the selection a client set, as |mime_type|. |done| runs later on the main thread,
+  // unless the compositor is destroyed first.
+  void ReadSelection(const std::string& mime_type, SelectionReadCallback done);
+  // Offers |mime_types| to clients as the selection, on behalf of the host; |send| delivers the
+  // data when a client pastes. It replaces any selection a client set. An empty list withdraws
+  // a host selection and leaves a client's selection alone.
+  void SetHostSelection(const std::vector<std::string>& mime_types, SelectionSendCallback send);
+  // Whether the current selection is one a client set (rather than none or the host's).
+  bool HasClientSelection() const;
 
  private:
   explicit Compositor(std::unique_ptr<CompositorImpl> impl);

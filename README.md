@@ -67,6 +67,10 @@ other widget.
     * Every toplevel without a parent is an application window. It is told it
       is maximized (or fullscreen) at the widget's size and follows layout
       changes.
+    * An application window that asks for fullscreen (a video player, a web
+      page's `requestFullscreen()`) is granted it at the widget's size, and
+      the controller reports it (`WaylandToplevel.fullscreen`), so the app can
+      enlarge the widget if it wants to.
     * Toplevels with a parent (`xdg_toplevel.set_parent`, i.e. GTK/Qt
       transient dialogs) keep their own size and are centred. If larger than
       the view, their title bar stays visible.
@@ -103,7 +107,13 @@ other widget.
     Flutter widgets underneath receive the events instead.
   * Pointer and keyboard can also be disabled separately per widget.
 * **Clipboard**: copy/paste works between clients inside the same nested
-  compositor.
+  compositor and, by default (`shareClipboard`), as text with the rest of the
+  desktop: text copied in a client goes to the host clipboard, and host text
+  is offered to clients.
+* **Input methods**: clients talk to the host's input method framework over
+  D-Bus. If the host leaves `GTK_IM_MODULE`/`QT_IM_MODULE` to the toolkit
+  (GNOME's default), `clientEnvironment()` names the running framework
+  (fcitx, or ibus through its portal), so CJK input works inside the view.
 
 ## Installation
 
@@ -177,12 +187,13 @@ await controller.setInputPassthrough(false);
 
 | Member | Description |
 | --- | --- |
-| `create({windowMode, keyboard, socketName, background, inputPassthrough, enableDmabuf})` | Starts a nested compositor and registers its texture. |
+| `create({windowMode, keyboard, socketName, background, inputPassthrough, enableDmabuf, shareClipboard})` | Starts a nested compositor and registers its texture. `shareClipboard` (default `true`) bridges text copy/paste with the host. |
 | `socketName`, `socketPath` | The Wayland socket clients connect to. |
-| `clientEnvironment([overrides])` | Environment for a client: sets `WAYLAND_DISPLAY`, removes `DISPLAY`, sets the toolkit backend variables. |
+| `clientEnvironment([overrides])` | Environment for a client: sets `WAYLAND_DISPLAY`, removes `DISPLAY`, sets the toolkit backend variables and `inputMethodEnvironment`. |
+| `inputMethodEnvironment` | Input method variables found at creation (see Features). |
 | `launch(exe, args, {environment, workingDirectory, mode})` | Starts a client with that environment. Its output goes to the app's stdout/stderr unless `mode` is `ProcessStartMode.normal` (then read both streams). Processes are killed on `dispose()`. |
 | `events` | Stream of `WaylandClientConnected/Disconnected` and `WaylandToplevelMapped/Unmapped/Changed`. |
-| `toplevel` | `ValueNotifier<WaylandToplevel?>`: the main window (title, app id, pid, size). |
+| `toplevel` | `ValueNotifier<WaylandToplevel?>`: the main window (title, app id, pid, size, fullscreen). |
 | `toplevels` | All mapped toplevels. |
 | `setInputPassthrough(bool)`, `inputPassthrough`, `inputPassthroughListenable` | The passthrough switch. |
 | `closeWindows()` | Sends `xdg_toplevel.close` to every window. |
@@ -251,9 +262,12 @@ changes.
 ## Limitations
 
 * No input-method/text-input protocol (`zwp_text_input_v3`). Composed input
-  (CJK IMEs) does not reach the client. Plain xkb typing works.
-* Drag-and-drop is cancelled. The clipboard is not bridged to the host
-  session; it works only between clients in the same nest.
+  works through the framework's D-Bus module (fcitx, ibus), not through
+  the compositor; candidate windows may be placed relative to the screen
+  rather than the text cursor. Plain xkb typing always works.
+* Drag-and-drop is cancelled. Only text is shared with the host clipboard
+  (images and files stay inside the nest), and the primary selection is not
+  bridged.
 * One output per view. Clients cannot position their own windows. Popups are
   constrained to the view.
 * No `wp_fractional_scale`, `xdg_activation`, `pointer-constraints` or
@@ -290,7 +304,7 @@ changes.
 | `linux/wnv_seat.cc` | Pointer, keyboard, touch, cursors, focus. |
 | `linux/wnv_viewporter.cc` | `wp_viewporter`. |
 | `linux/wnv_cursor_shape.cc` | `wp_cursor_shape_manager_v1`. |
-| `linux/wnv_data_device.cc` | Clipboard inside the nested session. |
+| `linux/wnv_data_device.cc` | Clipboard inside the nested session, host selection reads and offers. |
 | `linux/wnv_dmabuf.h` / `.cc` | linux-dmabuf protocol and EGL import. |
 | `linux/wnv_renderer.h` / `.cc` | `FlTextureGL`, render thread and output hand-off. |
 | `linux/wayland_native_view_plugin.cc` | Method channel, `dart:ffi` input, view lifecycle, GDK cursors. |

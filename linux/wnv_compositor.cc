@@ -880,6 +880,7 @@ CompositorImpl::~CompositorImpl() {
   if (callback_timer != 0) g_source_remove(callback_timer);
   if (refocus_idle != 0) g_source_remove(refocus_idle);
   publish_idle = fallback_timer = callback_timer = refocus_idle = 0;
+  DestroyDataDevice();
   if (display != nullptr) {
     wl_display_destroy_clients(display);
     wl_list_remove(&client_created_listener.listener.link);
@@ -1701,5 +1702,16 @@ void Compositor::SetFocus(bool focused, const std::vector<uint32_t>& keys) {
 
 void Compositor::CloseToplevels() { impl_->CloseToplevels(); }
 void Compositor::RequestCapture(const std::string& path) { impl_->RequestCapture(path); }
+
+void Compositor::ReadSelection(const std::string& mime_type, SelectionReadCallback done) {
+  impl_->ReadSelection(mime_type, std::move(done));
+}
+void Compositor::SetHostSelection(const std::vector<std::string>& mime_types,
+                                  SelectionSendCallback send) {
+  impl_->SetHostSelection(mime_types, std::move(send));
+}
+bool Compositor::HasClientSelection() const {
+  return impl_->selection != nullptr && !impl_->selection->host();
+}
 
 }  // namespace wnv

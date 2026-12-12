@@ -219,10 +219,16 @@ void ToplevelReassert(wl_resource* r) {
 }
 void ToplevelSetMaximized(wl_client*, wl_resource* r) { ToplevelReassert(r); }
 void ToplevelUnsetMaximized(wl_client*, wl_resource* r) { ToplevelReassert(r); }
+// Fullscreen is granted at the view's size and reported, so the app can enlarge the view. Clients
+// that wait for the state (WebKit's fullscreen API, video players) would hang otherwise.
 void ToplevelSetFullscreen(wl_client*, wl_resource* r, wl_resource*) {
-  ToplevelReassert(r);
+  XdgSurface* xs = XdgFromResource(r);
+  if (xs != nullptr) xs->comp->SetToplevelFullscreen(xs, true);
 }
-void ToplevelUnsetFullscreen(wl_client*, wl_resource* r) { ToplevelReassert(r); }
+void ToplevelUnsetFullscreen(wl_client*, wl_resource* r) {
+  XdgSurface* xs = XdgFromResource(r);
+  if (xs != nullptr) xs->comp->SetToplevelFullscreen(xs, false);
+}
 void ToplevelSetMinimized(wl_client*, wl_resource*) {}
 
 const struct xdg_toplevel_interface kToplevelImpl = {
@@ -561,6 +567,22 @@ void CompositorImpl::RaiseToplevel(XdgSurface* t) {
   }
 }
 
+bool CompositorImpl::IsFullscreen(const XdgSurface* xs) const {
+  if (xs == nullptr || xs->role != XdgRole::kToplevel || xs->parent != nullptr) return false;
+  return xs->fullscreen_requested || config.window_mode == WindowMode::kFullscreen;
+}
+
+void CompositorImpl::SetToplevelFullscreen(XdgSurface* xs, bool fullscreen) {
+  if (xs->role != XdgRole::kToplevel) return;
+  const bool was = IsFullscreen(xs);
+  xs->fullscreen_requested = fullscreen;
+  // Always answer: the client waits for a configure either way.
+  if (xs->initial_commit) SendToplevelConfigure(xs, true);
+  if (xs->mapped && IsFullscreen(xs) != was) {
+    EmitToplevelEvent(CompositorEvent::Type::kToplevelFullscreen, xs);
+  }
+}
+
 XdgSurface* CompositorImpl::ToplevelOf(Surface* s) const {
   for (int guard = 0; s != nullptr && guard < 64; guard++) {
     if (s->subsurface != nullptr) {
@@ -595,7 +617,11 @@ void CompositorImpl::SendToplevelConfigure(XdgSurface* xs, bool force) {
   const bool app_window = (xs->parent == nullptr);
   int32_t w = 0, h = 0;
   std::vector<uint32_t> states;
-  if (app_window) {
+  if (app_window && xs->fullscreen_requested) {
+    w = static_cast<int32_t>(std::lround(view_w));
+    h = static_cast<int32_t>(std::lround(view_h));
+    states.push_back(XDG_TOPLEVEL_STATE_FULLSCREEN);
+  } else if (app_window) {
     w = static_cast<int32_t>(std::lround(view_w));
     h = static_cast<int32_t>(std::lround(view_h));
     switch (config.window_mode) {
@@ -850,6 +876,7 @@ void CompositorImpl::EmitToplevelEvent(CompositorEvent::Type type, XdgSurface* x
   Box g = xs->EffectiveGeometry();
   ev.width = g.width;
   ev.height = g.height;
+  ev.fullscreen = IsFullscreen(xs);
   if (xs->surface != nullptr) {
     pid_t pid = 0;
     uid_t uid;

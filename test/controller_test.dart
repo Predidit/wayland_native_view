@@ -53,6 +53,14 @@ void main() {
     final create = calls.single;
     expect(create.method, 'create');
     expect((create.arguments as Map<Object?, Object?>)['xkbLayout'], 'de');
+    expect((create.arguments as Map<Object?, Object?>)['shareClipboard'], isTrue);
+  }, skip: skip);
+
+  test('clipboard sharing can be turned off', () async {
+    final controller = await WaylandNativeViewController.create(shareClipboard: false);
+    addTearDown(controller.dispose);
+
+    expect((calls.single.arguments as Map<Object?, Object?>)['shareClipboard'], isFalse);
   }, skip: skip);
 
   test('clientEnvironment points clients at the nested compositor', () async {
@@ -64,6 +72,38 @@ void main() {
     expect(env['GDK_BACKEND'], 'wayland');
     expect(env.containsKey('DISPLAY'), isFalse);
     expect(env['FOO'], 'bar');
+  }, skip: skip);
+
+  test('clientEnvironment adds the input method the native side found', () async {
+    messenger.setMockMethodCallHandler(channel, (MethodCall call) async {
+      calls.add(call);
+      if (call.method == 'create') {
+        return <String, Object?>{
+          'viewId': 2,
+          'textureId': 8,
+          'socketName': 'wnv-test-2',
+          'socketPath': '/run/user/1000/wnv-test-2',
+          'inputMethodEnvironment': <String, Object?>{
+            'GTK_IM_MODULE': 'ibus',
+            'IBUS_USE_PORTAL': '1',
+          },
+        };
+      }
+      return null;
+    });
+    final controller = await WaylandNativeViewController.create();
+    addTearDown(controller.dispose);
+
+    expect(controller.inputMethodEnvironment, <String, String>{
+      'GTK_IM_MODULE': 'ibus',
+      'IBUS_USE_PORTAL': '1',
+    });
+    expect(controller.clientEnvironment()['GTK_IM_MODULE'], 'ibus');
+    expect(controller.clientEnvironment()['IBUS_USE_PORTAL'], '1');
+    expect(
+      controller.clientEnvironment(<String, String>{'GTK_IM_MODULE': 'simple'})['GTK_IM_MODULE'],
+      'simple',
+    );
   }, skip: skip);
 
   test('the passthrough switch reaches the native side once per change', () async {
@@ -131,5 +171,37 @@ void main() {
     expect(events, hasLength(2));
     expect(events.first, isA<WaylandToplevelMapped>());
     expect(events.last, isA<WaylandToplevelUnmapped>());
+  }, skip: skip);
+
+  test('fullscreen requests are reported as toplevel changes', () async {
+    final controller = await WaylandNativeViewController.create();
+    addTearDown(controller.dispose);
+    final events = <WaylandViewEvent>[];
+    final sub = controller.events.listen(events.add);
+    addTearDown(sub.cancel);
+
+    Map<String, Object?> event(String type, bool fullscreen) => <String, Object?>{
+      'viewId': 1,
+      'type': type,
+      'pid': 42,
+      'toplevelId': 3,
+      'title': 'Video',
+      'appId': 'org.example.Video',
+      'width': 800,
+      'height': 600,
+      'fullscreen': fullscreen,
+    };
+    await sendEvent(event('toplevelMapped', false));
+    expect(controller.toplevel.value?.fullscreen, isFalse);
+
+    await sendEvent(event('toplevelFullscreen', true));
+    expect(controller.toplevel.value?.fullscreen, isTrue);
+    await sendEvent(event('toplevelFullscreen', false));
+    expect(controller.toplevel.value?.fullscreen, isFalse);
+
+    await pumpEventQueue();
+    expect(events, hasLength(3));
+    expect(events[1], isA<WaylandToplevelChanged>());
+    expect((events[1] as WaylandToplevelChanged).toplevel.fullscreen, isTrue);
   }, skip: skip);
 }

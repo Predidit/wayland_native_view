@@ -1,8 +1,11 @@
 #include "include/wayland_native_view/wayland_native_view_plugin.h"
 
 #include <flutter_linux/flutter_linux.h>
+#include <gio/gunixoutputstream.h>
 #include <gtk/gtk.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -22,6 +25,19 @@ struct ViewEntry {
   FlTexture* texture = nullptr;
   // Pressed keys staged by wnv_input_focus_key for the next wnv_input_focus.
   std::vector<uint32_t> focus_keys;
+  // Text selections are copied between the host clipboard and the nested session.
+  bool share_clipboard = false;
+  // The text this view last put on the host clipboard; it comes back as an owner change.
+  std::string text_to_host;
+};
+
+// Text MIME types offered to clients for the host clipboard, all served as UTF-8.
+const char* const kHostTextMimeTypes[] = {
+    "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING",
+};
+// Client MIME types read for the host clipboard, in order of preference.
+const char* const kClientTextMimeTypes[] = {
+    "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING",
 };
 
 // Every live view of every plugin instance (one per engine), by process-unique id, so the FFI
@@ -51,6 +67,9 @@ struct _WaylandNativeViewPlugin {
   GdkCursor* applied_cursor;
   // The toplevel GtkWindow showing Flutter (weak), watched for activation.
   GtkWindow* host_window;
+  // The host CLIPBOARD selection, watched while a view shares it.
+  GtkClipboard* host_clipboard;
+  gulong owner_change_handler;
 };
 
 G_DEFINE_TYPE(WaylandNativeViewPlugin, wayland_native_view_plugin, g_object_get_type())
@@ -199,6 +218,7 @@ static const char* EventTypeName(wnv::CompositorEvent::Type type) {
     case wnv::CompositorEvent::Type::kToplevelTitle: return "toplevelTitle";
     case wnv::CompositorEvent::Type::kToplevelAppId: return "toplevelAppId";
     case wnv::CompositorEvent::Type::kToplevelSize: return "toplevelSize";
+    case wnv::CompositorEvent::Type::kToplevelFullscreen: return "toplevelFullscreen";
   }
   return "unknown";
 }
@@ -214,7 +234,161 @@ static void SendEvent(WaylandNativeViewPlugin* self, int64_t view_id,
   fl_value_set_string_take(map, "appId", fl_value_new_string(ev.app_id.c_str()));
   fl_value_set_string_take(map, "width", fl_value_new_int(ev.width));
   fl_value_set_string_take(map, "height", fl_value_new_int(ev.height));
+  fl_value_set_string_take(map, "fullscreen", fl_value_new_bool(ev.fullscreen));
   fl_method_channel_invoke_method(self->channel, "onEvent", map, nullptr, nullptr, nullptr);
+}
+
+// --- Clipboard sharing -------------------------------------------------------------------------
+
+// Writes |text| to |fd| without blocking the main thread, then closes it.
+static void WriteTextToFd(int fd, const std::string& text) {
+  GOutputStream* stream = g_unix_output_stream_new(fd, TRUE);
+  GBytes* bytes = g_bytes_new(text.data(), text.size());
+  gsize size = 0;
+  const void* data = g_bytes_get_data(bytes, &size);
+  g_output_stream_write_all_async(
+      stream, data, size, G_PRIORITY_DEFAULT, nullptr,
+      [](GObject* source, GAsyncResult* result, gpointer user_data) {
+        g_autoptr(GError) error = nullptr;
+        if (!g_output_stream_write_all_finish(G_OUTPUT_STREAM(source), result, nullptr,
+                                              &error) &&
+            !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_BROKEN_PIPE)) {
+          g_warning("[wayland_native_view] clipboard write failed: %s", error->message);
+        }
+        g_output_stream_close(G_OUTPUT_STREAM(source), nullptr, nullptr);
+        g_bytes_unref(static_cast<GBytes*>(user_data));
+        g_object_unref(source);
+      },
+      bytes);
+}
+
+// Offers the host's text to the nested session of |entry|, or withdraws an earlier offer.
+static void OfferHostText(ViewEntry* entry, const gchar* text) {
+  if (text == nullptr) {
+    entry->compositor->SetHostSelection({}, nullptr);
+    return;
+  }
+  // Our own copy coming back: keep the client's selection, which may offer richer types.
+  if (entry->compositor->HasClientSelection() && entry->text_to_host == text) return;
+  std::vector<std::string> mime_types(std::begin(kHostTextMimeTypes),
+                                      std::end(kHostTextMimeTypes));
+  std::string copy(text);
+  entry->compositor->SetHostSelection(
+      mime_types, [copy](const std::string&, int fd) { WriteTextToFd(fd, copy); });
+}
+
+static void RefreshHostSelection(WaylandNativeViewPlugin* self) {
+  if (self->host_clipboard == nullptr) return;
+  gtk_clipboard_request_text(
+      self->host_clipboard,
+      [](GtkClipboard*, const gchar* text, gpointer user_data) {
+        auto* self = static_cast<WaylandNativeViewPlugin*>(user_data);
+        if (self->views != nullptr) {
+          for (auto& kv : *self->views) {
+            if (kv.second->share_clipboard) OfferHostText(kv.second.get(), text);
+          }
+        }
+        g_object_unref(self);
+      },
+      g_object_ref(self));
+}
+
+static void OnHostOwnerChange(GtkClipboard*, GdkEvent*, gpointer user_data) {
+  RefreshHostSelection(static_cast<WaylandNativeViewPlugin*>(user_data));
+}
+
+static void WatchHostClipboard(WaylandNativeViewPlugin* self) {
+  if (self->host_clipboard != nullptr) return;
+  GdkDisplay* display = gdk_display_get_default();
+  if (display == nullptr) return;
+  self->host_clipboard = gtk_clipboard_get_for_display(display, GDK_SELECTION_CLIPBOARD);
+  self->owner_change_handler = g_signal_connect(self->host_clipboard, "owner-change",
+                                                G_CALLBACK(OnHostOwnerChange), self);
+}
+
+static void UnwatchHostClipboard(WaylandNativeViewPlugin* self) {
+  if (self->host_clipboard == nullptr) return;
+  g_signal_handler_disconnect(self->host_clipboard, self->owner_change_handler);
+  self->owner_change_handler = 0;
+  self->host_clipboard = nullptr;
+}
+
+// A client set the nested selection: put its text on the host clipboard.
+static void OnNestedSelection(WaylandNativeViewPlugin* self, int64_t view_id,
+                              const std::vector<std::string>& mime_types) {
+  ViewEntry* entry = FindView(self, view_id);
+  if (entry == nullptr || !entry->share_clipboard || self->host_clipboard == nullptr) return;
+  std::string mime;
+  for (const char* candidate : kClientTextMimeTypes) {
+    if (std::find(mime_types.begin(), mime_types.end(), candidate) != mime_types.end()) {
+      mime = candidate;
+      break;
+    }
+  }
+  if (mime.empty()) return;
+  entry->compositor->ReadSelection(mime, [self, view_id](bool ok, std::string data) {
+    ViewEntry* entry = FindView(self, view_id);
+    if (!ok || entry == nullptr || self->host_clipboard == nullptr) return;
+    if (!g_utf8_validate(data.data(), static_cast<gssize>(data.size()), nullptr)) {
+      g_autofree gchar* converted =
+          g_convert(data.data(), static_cast<gssize>(data.size()), "UTF-8", "ISO-8859-1",
+                    nullptr, nullptr, nullptr);
+      if (converted == nullptr) return;
+      data = converted;
+    }
+    entry->text_to_host = data;
+    gtk_clipboard_set_text(self->host_clipboard, data.data(), static_cast<gint>(data.size()));
+  });
+}
+
+// Whether |name| is owned on |bus|, or (with |activatable|) can be started on demand.
+static bool BusHasName(GDBusConnection* bus, const char* name, bool activatable) {
+  g_autoptr(GVariant) owned = g_dbus_connection_call_sync(
+      bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+      "NameHasOwner", g_variant_new("(s)", name), G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE,
+      500, nullptr, nullptr);
+  gboolean has = FALSE;
+  if (owned != nullptr) g_variant_get(owned, "(b)", &has);
+  if (has || !activatable) return has;
+  g_autoptr(GVariant) names = g_dbus_connection_call_sync(
+      bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+      "ListActivatableNames", nullptr, G_VARIANT_TYPE("(as)"), G_DBUS_CALL_FLAGS_NONE, 500,
+      nullptr, nullptr);
+  if (names == nullptr) return false;
+  g_autofree const gchar** list = nullptr;
+  g_variant_get(names, "(^a&s)", &list);
+  for (const gchar** n = list; n != nullptr && *n != nullptr; ++n) {
+    if (strcmp(*n, name) == 0) return true;
+  }
+  return false;
+}
+
+// Clients in the nest cannot reach the host's input method through the desktop's text-input
+// protocol, so GTK and Qt must talk to it over D-Bus. When the host left the toolkit to pick
+// (unset, or "wayland"), this names the running framework's module for clients.
+static FlValue* InputMethodEnvironment() {
+  FlValue* env = fl_value_new_map();
+  auto toolkit_default = [](const char* variable) {
+    const char* value = g_getenv(variable);
+    return value == nullptr || *value == '\0' || g_ascii_strcasecmp(value, "wayland") == 0;
+  };
+  const bool gtk = toolkit_default("GTK_IM_MODULE");
+  const bool qt = toolkit_default("QT_IM_MODULE");
+  if (!gtk && !qt) return env;
+  g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+  if (bus == nullptr) return env;
+  const char* module = nullptr;
+  if (BusHasName(bus, "org.fcitx.Fcitx5", false) || BusHasName(bus, "org.fcitx.Fcitx", false)) {
+    module = "fcitx";
+  } else if (BusHasName(bus, "org.freedesktop.portal.IBus", true)) {
+    // ibus-daemon's own bus address is keyed by the display name; the portal is not.
+    module = "ibus";
+    fl_value_set_string_take(env, "IBUS_USE_PORTAL", fl_value_new_string("1"));
+  }
+  if (module == nullptr) return env;
+  if (gtk) fl_value_set_string_take(env, "GTK_IM_MODULE", fl_value_new_string(module));
+  if (qt) fl_value_set_string_take(env, "QT_IM_MODULE", fl_value_new_string(module));
+  return env;
 }
 
 static FlMethodResponse* HandleCreate(WaylandNativeViewPlugin* self, FlValue* args) {
@@ -239,6 +413,7 @@ static FlMethodResponse* HandleCreate(WaylandNativeViewPlugin* self, FlValue* ar
   const int64_t view_id = g_next_view_id++;
   auto entry = std::make_unique<ViewEntry>();
   ViewEntry* raw = entry.get();
+  entry->share_clipboard = MapBool(args, "shareClipboard", false);
 
   wnv::CompositorCallbacks callbacks;
   callbacks.frame_available = [self, raw]() {
@@ -251,6 +426,9 @@ static FlMethodResponse* HandleCreate(WaylandNativeViewPlugin* self, FlValue* ar
     SendEvent(self, view_id, ev);
   };
   callbacks.cursor = [self](const wnv::CursorImage* img) { ApplyClientCursor(self, img); };
+  callbacks.selection = [self, view_id](const std::vector<std::string>& mime_types) {
+    OnNestedSelection(self, view_id, mime_types);
+  };
 
   std::string error;
   entry->compositor = wnv::Compositor::Create(config, std::move(callbacks), &error);
@@ -276,8 +454,13 @@ static FlMethodResponse* HandleCreate(WaylandNativeViewPlugin* self, FlValue* ar
                            fl_value_new_string(entry->compositor->socket_path().c_str()));
   fl_value_set_string_take(result, "dmabuf",
                            fl_value_new_bool(entry->compositor->dmabuf_enabled()));
+  fl_value_set_string_take(result, "inputMethodEnvironment", InputMethodEnvironment());
   LiveViews()[view_id] = raw;
   (*self->views)[view_id] = std::move(entry);
+  if (raw->share_clipboard) {
+    WatchHostClipboard(self);
+    RefreshHostSelection(self);
+  }
   return FL_METHOD_RESPONSE(fl_method_success_response_new(result));
 }
 
@@ -420,6 +603,7 @@ static void wayland_native_view_plugin_dispose(GObject* object) {
     self->views = nullptr;
   }
   UnwatchHostWindow(self);
+  UnwatchHostClipboard(self);
   g_clear_object(&self->saved_cursor);
   g_clear_object(&self->applied_cursor);
   g_clear_object(&self->channel);

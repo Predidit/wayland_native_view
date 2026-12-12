@@ -184,6 +184,7 @@ struct XdgSurface {
 
   std::string title, app_id;
   XdgSurface* parent = nullptr;
+  bool fullscreen_requested = false;  // xdg_toplevel.set_fullscreen, granted to app windows
   int32_t sent_width = -1, sent_height = -1;
   std::vector<uint32_t> sent_states;
   wl_resource* decoration = nullptr;
@@ -206,10 +207,25 @@ struct DmabufBuffer {
   uint64_t release_after_seq = 0;
 };
 
+// A client's wl_data_source, or the host's clipboard (no resource) offered to clients.
 struct DataSource {
   CompositorImpl* comp = nullptr;
   wl_resource* resource = nullptr;
   std::vector<std::string> mime_types;
+  SelectionSendCallback host_send;  // host sources only
+
+  bool host() const { return resource == nullptr; }
+  bool Offers(const std::string& mime_type) const;
+};
+
+// A pending Compositor::ReadSelection: the read end of the pipe handed to the source client.
+struct SelectionRead {
+  CompositorImpl* comp = nullptr;
+  int fd = -1;
+  guint io_watch = 0;
+  guint timeout = 0;
+  std::string data;
+  SelectionReadCallback done;
 };
 
 struct DataOffer {
@@ -319,6 +335,8 @@ class CompositorImpl {
   void ResetKeyState(const std::vector<uint32_t>& held);
   void RaiseToplevel(XdgSurface* xs);
   XdgSurface* ToplevelOf(Surface* s) const;
+  bool IsFullscreen(const XdgSurface* xs) const;
+  void SetToplevelFullscreen(XdgSurface* xs, bool fullscreen);
   Box ParentGeometryGlobal(XdgSurface* parent) const;
   void EmitToplevelEvent(CompositorEvent::Type type, XdgSurface* xs);
 
@@ -377,12 +395,17 @@ class CompositorImpl {
 
   wl_global* data_device_manager_global = nullptr;
   wl_list data_device_resources;
-  DataSource* selection = nullptr;
+  DataSource* selection = nullptr;  // a host source here is owned by the compositor
   std::vector<DataOffer*> offers;
+  std::vector<SelectionRead*> selection_reads;
   bool InitDataDevice();
   void SetSelection(DataSource* source);
   void SendSelection(wl_client* client);
   void DataSourceDestroyed(DataSource* source);
+  void ReadSelection(const std::string& mime_type, SelectionReadCallback done);
+  void FinishSelectionRead(SelectionRead* read, bool ok);
+  void SetHostSelection(const std::vector<std::string>& mime_types, SelectionSendCallback send);
+  void DestroyDataDevice();
 
   wl_global* dmabuf_global = nullptr;
   bool InitDmabuf();

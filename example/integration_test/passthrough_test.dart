@@ -1,6 +1,7 @@
-// End-to-end test: embeds a WebKitGTK client in a WaylandNativeView and checks
-// that pointer, wheel and keyboard input reach it, and that nothing does while
-// passthrough is disabled.
+// End-to-end tests: embed a WebKitGTK client in a WaylandNativeView and check
+// that pointer, wheel and keyboard input reach it (and nothing does while
+// passthrough is disabled), that rendering and resizing follow the view, and
+// that the clipboard and fullscreen requests work across the nested display.
 //
 // The test page mirrors its state into document.title, which the client
 // copies to its xdg_toplevel title, which the controller reports back:
@@ -407,6 +408,96 @@ Gtk.main()
     await checkColor('erase-top', <int>[0, 0, 255, 255], bottomRight: <int>[0, 255, 255, 255]);
   });
 
+  testWidgets('the clipboard is shared with the host and fullscreen requests are granted', (
+    WidgetTester tester,
+  ) async {
+    final page = File('${assets.dir.path}/clipboard_page.html');
+    await page.writeAsString(_kClipboardPageHtml);
+    final viewKey = GlobalKey();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox.fromSize(
+            size: kViewSize,
+            child: WaylandNativeView(key: viewKey, controller: controller, autofocus: true),
+          ),
+        ),
+      ),
+    );
+    await controller.launch('python3', <String>[assets.clientScript, page.uri.toString()]);
+    await waitFor(tester, () => title() == 'ready', 'the test page to load');
+    expect(controller.toplevel.value!.fullscreen, isFalse);
+
+    final origin = tester.getTopLeft(find.byKey(viewKey));
+    var pointer = 300;
+    Future<void> click(Offset local) async {
+      final position = origin + local;
+      await tester.sendEventToBinding(
+        PointerHoverEvent(kind: PointerDeviceKind.mouse, device: 9, position: position),
+      );
+      await tester.sendEventToBinding(
+        PointerDownEvent(
+          kind: PointerDeviceKind.mouse,
+          device: 9,
+          pointer: ++pointer,
+          position: position,
+          buttons: kPrimaryButton,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 30));
+      await tester.sendEventToBinding(
+        PointerUpEvent(
+          kind: PointerDeviceKind.mouse,
+          device: 9,
+          pointer: pointer,
+          position: position,
+        ),
+      );
+      await tester.pump();
+    }
+
+    Future<void> control(LogicalKeyboardKey key) async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft, platform: 'linux');
+      await tester.sendKeyEvent(key, platform: 'linux');
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft, platform: 'linux');
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+
+    Future<String?> hostText() async => (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+
+    // --- Nested -> host: copy the field's text inside the client.
+    await click(const Offset(170, 40));
+    await settle(tester, 200);
+    await control(LogicalKeyboardKey.keyA);
+    await control(LogicalKeyboardKey.keyC);
+    final deadline = DateTime.now().add(const Duration(seconds: 10));
+    while (await hostText() != 'copied inside') {
+      if (DateTime.now().isAfter(deadline)) fail('host clipboard is "${await hostText()}"');
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    // --- Host -> nested: paste what Flutter copied.
+    await Clipboard.setData(const ClipboardData(text: 'copied in flutter'));
+    await settle(tester, 300);
+    await control(LogicalKeyboardKey.keyA);
+    await control(LogicalKeyboardKey.keyV);
+    await waitFor(tester, () => state()['text'] == 'copied in flutter', 'the pasted text');
+
+    // --- Fullscreen: the page's request is granted at the view size and reported.
+    await click(const Offset(120, 130));
+    await waitFor(tester, () => state()['fs'] == '1', 'the page to enter fullscreen');
+    await waitFor(tester, () => controller.toplevel.value!.fullscreen, 'the fullscreen state');
+    expect(state()['size'], '${kViewSize.width.toInt()}x${kViewSize.height.toInt()}');
+    await click(const Offset(120, 130));
+    await waitFor(tester, () => state()['fs'] == '0', 'the page to leave fullscreen');
+    await waitFor(
+      tester,
+      () => !controller.toplevel.value!.fullscreen,
+      'the fullscreen state to clear',
+    );
+  });
+
   testWidgets('the client follows the view size', (WidgetTester tester) async {
     final size = ValueNotifier<Size>(const Size(640, 400));
     await tester.pumpWidget(
@@ -435,3 +526,43 @@ Gtk.main()
     );
   });
 }
+
+/// A field holding "copied inside" and a button toggling fullscreen; mirrors its state into the
+/// title as `text=...;fs=0|1;size=WxH`.
+const String _kClipboardPageHtml = r'''
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ready</title>
+<style>
+  html, body { margin: 0; background: #263238; }
+  #field { position: absolute; left: 20px; top: 20px; width: 300px; height: 40px; font-size: 20px; }
+  #toggle { position: absolute; left: 20px; top: 100px; width: 200px; height: 60px; }
+</style>
+</head>
+<body>
+<input id="field" value="copied inside">
+<button id="toggle">fullscreen</button>
+<script>
+  const state = { text: 'copied inside', fs: 0 };
+  function sync() {
+    document.title = 'text=' + state.text + ';fs=' + state.fs + ';size=' +
+      window.innerWidth + 'x' + window.innerHeight;
+  }
+  document.getElementById('field').addEventListener('input', (e) => {
+    state.text = e.target.value;
+    sync();
+  });
+  document.getElementById('toggle').addEventListener('click', () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen();
+  });
+  document.addEventListener('fullscreenchange', () => {
+    state.fs = document.fullscreenElement ? 1 : 0;
+    sync();
+  });
+</script>
+</body>
+</html>
+''';
